@@ -1,4 +1,5 @@
-import { protect, authorize } from "../middleware/authMiddleware.js";
+import { protect } from "../middleware/authMiddleware.js";
+import { authorize } from "../middleware/authorize.js";
 import express from "express";
 import { getHeatmapData } from "../controllers/heatmapController.js";
 

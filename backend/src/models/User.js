@@ -1,3 +1,4 @@
+
 import mongoose from "mongoose";
 import bcrypt from "bcryptjs";
 
@@ -35,7 +36,12 @@ const userSchema = new mongoose.Schema(
         role: {
             type: String,
             enum: ["owner", "employee"],
-            default: "owner",
+            required: true,
+        },
+
+        isActive: {
+            type: Boolean,
+            default: true,
         },
     },
     {
@@ -43,16 +49,25 @@ const userSchema = new mongoose.Schema(
     }
 );
 
-userSchema.pre("save", async function () {
-    if (!this.isModified("password")) {
-        return;
+// Only one owner can exist in this bakery.
+userSchema.index(
+    { role: 1 },
+    {
+        unique: true,
+        partialFilterExpression: { role: "owner" },
+        name: "single_bakery_owner",
     }
+);
+
+// Hash password before saving.
+userSchema.pre("save", async function () {
+    if (!this.isModified("password")) return;
 
     this.password = await bcrypt.hash(this.password, 10);
 });
 
 userSchema.methods.comparePassword = async function (enteredPassword) {
-    return await bcrypt.compare(enteredPassword, this.password);
+    return bcrypt.compare(enteredPassword, this.password);
 };
 
 const User = mongoose.model("User", userSchema);
