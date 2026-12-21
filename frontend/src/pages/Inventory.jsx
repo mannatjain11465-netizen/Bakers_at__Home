@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { useSearchParams } from "react-router-dom";
 import IngredientTable from "../components/IngredientTable";
 import LowStockTable from "../components/LowStockTable";
+import MovementHistory from "../components/MovementHistory";
 import StockOperations from "../components/StockOperations";
 import Layout from "../components/Layout";
 
@@ -158,6 +159,8 @@ function Inventory() {
                             activeTab === tab.id ? <LowStockTable /> : null
                         ) : tab.id === "stock-operations" ? (
                             activeTab === tab.id ? <StockOperations /> : null
+                        ) : tab.id === "movement-history" ? (
+                            activeTab === tab.id ? <MovementHistory /> : null
                         ) : (
                             <>
                                 <h2 className="mb-2 text-xl font-semibold text-slate-800">
