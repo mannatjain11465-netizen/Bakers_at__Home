@@ -9,6 +9,34 @@ const isFiniteNonNegativeDecimal = (value) => {
         !text.startsWith("-");
 };
 
+const MAX_STOCK_MAGNITUDE = Number.MAX_SAFE_INTEGER / 1000;
+
+const toThousandths = (value) => {
+    if (
+        !Number.isFinite(value) ||
+        value < 0 ||
+        value > MAX_STOCK_MAGNITUDE
+    ) {
+        return null;
+    }
+
+    const thousandths = Math.round(value * 1000);
+
+    if (
+        !Number.isSafeInteger(thousandths) ||
+        thousandths / 1000 !== value
+    ) {
+        return null;
+    }
+
+    return BigInt(thousandths);
+};
+
+const isValidStockValue = (value) =>
+    Number.isFinite(value) &&
+    value >= 0 &&
+    toThousandths(value) !== null;
+
 const ingredientSchema = new mongoose.Schema(
     {
         name: {
@@ -38,8 +66,9 @@ const ingredientSchema = new mongoose.Schema(
             default: 0,
             min: 0,
             validate: {
-                validator: Number.isFinite,
-                message: "Current stock must be finite.",
+                validator: isValidStockValue,
+                message:
+                    "Current stock must be finite, non-negative, and exactly representable in safe thousandths.",
             },
         },
 
@@ -49,8 +78,9 @@ const ingredientSchema = new mongoose.Schema(
             default: 0,
             min: 0,
             validate: {
-                validator: Number.isFinite,
-                message: "Minimum stock must be finite.",
+                validator: isValidStockValue,
+                message:
+                    "Minimum stock must be finite, non-negative, and exactly representable in safe thousandths.",
             },
         },
 
