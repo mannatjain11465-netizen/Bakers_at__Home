@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { useSearchParams } from "react-router-dom";
+import IngredientTable from "../components/IngredientTable";
 import Layout from "../components/Layout";
 
 const tabs = [
@@ -25,9 +26,27 @@ const tabs = [
     },
 ];
 
+const getStoredUser = () => {
+    try {
+        const storedUser = localStorage.getItem("user");
+        if (!storedUser) {
+            return null;
+        }
+
+        const user = JSON.parse(storedUser);
+        return user && typeof user === "object" && !Array.isArray(user)
+            ? user
+            : null;
+    } catch {
+        return null;
+    }
+};
+
 function Inventory() {
     const [searchParams, setSearchParams] = useSearchParams();
     const tabRefs = useRef({});
+    const user = getStoredUser();
+    const isOwner = user?.role === "owner";
     const tabValues = searchParams.getAll("tab");
     const requestedTab = tabValues.length === 1 ? tabValues[0] : null;
     const activeTab = tabs.some((tab) => tab.id === requestedTab)
@@ -129,10 +148,18 @@ function Inventory() {
                         hidden={activeTab !== tab.id}
                         className="mt-6 rounded-xl border border-pink-100 bg-white p-6 shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pink-500"
                     >
-                        <h2 className="mb-2 text-xl font-semibold text-slate-800">
-                            {tab.label}
-                        </h2>
-                        <p className="text-gray-600">{tab.placeholder}</p>
+                        {tab.id === "ingredients" ? (
+                            activeTab === tab.id ? (
+                                <IngredientTable isOwner={isOwner} />
+                            ) : null
+                        ) : (
+                            <>
+                                <h2 className="mb-2 text-xl font-semibold text-slate-800">
+                                    {tab.label}
+                                </h2>
+                                <p className="text-gray-600">{tab.placeholder}</p>
+                            </>
+                        )}
                     </div>
                 ))}
             </section>
