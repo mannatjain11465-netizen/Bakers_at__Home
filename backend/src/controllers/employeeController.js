@@ -227,7 +227,7 @@ export const deleteEmployee = async (req, res) => {
         const employee = await User.findOne({
             _id: id,
             role: "employee",
-        });
+        }).select("+tokenVersion");
 
         if (!employee) {
             return res.status(404).json({

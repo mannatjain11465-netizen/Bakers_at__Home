@@ -45,7 +45,7 @@ export const protect = async (req, res, next) => {
         }
 
         // Reject old tokens after account deactivation.
-        if (decoded.tokenVersion !== user.tokenVersion) {
+        if ((decoded.tokenVersion ?? 0) !== user.tokenVersion) {
             return res.status(401).json({
                 success: false,
                 message: "Session expired. Please log in again.",
