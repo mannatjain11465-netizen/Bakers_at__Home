@@ -1,0 +1,497 @@
+diff --git a/backend/test/stockMovementApi.test.js b/backend/test/stockMovementApi.test.js
+index c3c2005..5ffeb26 100644
+--- a/backend/test/stockMovementApi.test.js
++++ b/backend/test/stockMovementApi.test.js
+@@ -9,6 +9,7 @@ import {
+ } from "node:test";
+ import mongoose from "mongoose";
+ import { MongoMemoryReplSet } from "mongodb-memory-server";
++import jwt from "jsonwebtoken";
+ import request from "supertest";
+ 
+ import app from "../src/app.js";
+@@ -71,6 +72,42 @@ const stockRequest = ({
+         .set("Idempotency-Key", idempotencyKey)
+         .send({ quantity, reason, ...body });
+ 
++const historyRequest = ({
++    path = "/api/inventory/movements",
++    token = ownerToken,
++    query,
++} = {}) => {
++    let requestBuilder = request(app).get(path);
++    if (token) requestBuilder = requestBuilder.set(auth(token));
++    if (query) requestBuilder = requestBuilder.query(query);
++    return requestBuilder;
++};
++
++const createHistoryMovement = async ({
++    ingredient,
++    type = "IN",
++    quantity = 1,
++    previousStock = 0,
++    newStock = previousStock + quantity,
++    performedBy = ownerId,
++    createdAt = new Date(),
++    adjustmentDirection,
++} = {}) => StockMovement.create({
++    ingredient: ingredient._id,
++    type,
++    quantity,
++    unit: ingredient.unit,
++    previousStock,
++    newStock,
++    ...(adjustmentDirection ? { adjustmentDirection } : {}),
++    reason: "History test movement",
++    performedBy,
++    idempotencyKey: `history-key-${new mongoose.Types.ObjectId()}`,
++    requestHash: `history-hash-${new mongoose.Types.ObjectId()}`,
++    createdAt,
++    updatedAt: createdAt,
++});
++
+ describe("Stock In / Stock Out API", () => {
+     before(async () => {
+         if (mongoose.connection.readyState !== 0) {
+@@ -700,4 +737,441 @@ describe("Stock In / Stock Out API", () => {
+         assert.equal((await Ingredient.findById(ingredient._id)).currentStock, 3);
+         assert.equal(await StockMovement.countDocuments({}), 1);
+     });
++
++    test("owners and employees can read nested and global movement history safely", async () => {
++        const ingredient = await createIngredient({ name: "History Cocoa" });
++        const stockIn = await stockRequest({
++            ingredientId: ingredient._id,
++            quantity: "2.125",
++            idempotencyKey: "history-access-in",
++        });
++        const stockOut = await stockRequest({
++            operation: "stock-out",
++            ingredientId: ingredient._id,
++            quantity: "0.5",
++            token: employeeToken,
++            idempotencyKey: "history-access-out",
++        });
++        assert.equal(stockIn.status, 201, stockIn.text);
++        assert.equal(stockOut.status, 201, stockOut.text);
++
++        const paths = [
++            `/api/ingredients/${ingredient._id}/movements`,
++            "/api/inventory/movements",
++        ];
++        let nestedEmployeeResponse;
++        for (const path of paths) {
++            for (const token of [ownerToken, employeeToken]) {
++                const response = await historyRequest({ path, token });
++                assert.equal(response.status, 200, response.text);
++                assert.equal(response.body.success, true);
++                assert.equal(response.body.data.length, 2);
++                assert.deepEqual(response.body.pagination, {
++                    page: 1,
++                    limit: 25,
++                    hasMore: false,
++                    nextPage: null,
++                });
++                if (path.startsWith("/api/ingredients/") && token === employeeToken) {
++                    nestedEmployeeResponse = response;
++                }
++            }
++        }
++
++        const [latest, earliest] = nestedEmployeeResponse.body.data;
++        assert.equal(latest.type, "OUT");
++        assert.equal(latest.quantity, "0.5");
++        assert.equal(latest.unit, "g");
++        assert.equal(latest.previousStock, "2.125");
++        assert.equal(latest.newStock, "1.625");
++        assert.equal(latest.reason, "Inventory delivery");
++        assert.equal(latest.ingredient._id, ingredient._id.toString());
++        assert.equal(latest.ingredient.name, "History Cocoa");
++        assert.equal(latest.performedBy._id, employeeId);
++        assert.equal(latest.performedBy.name, "Stock Test Employee");
++        assert.equal(earliest.performedBy._id, ownerId);
++
++        assert.deepEqual(
++            Object.keys(latest).sort(),
++            [
++                "_id",
++                "createdAt",
++                "ingredient",
++                "newStock",
++                "performedBy",
++                "previousStock",
++                "quantity",
++                "reason",
++                "type",
++                "unit",
++            ].sort()
++        );
++        assert.deepEqual(Object.keys(latest.ingredient).sort(), ["_id", "name"]);
++        assert.deepEqual(Object.keys(latest.performedBy).sort(), ["_id", "name"]);
++        assert.equal((await Ingredient.findById(ingredient._id)).currentStock, 1.625);
++        assert.equal(await StockMovement.countDocuments({}), 2);
++    });
++
++    test("history endpoints reject unauthenticated and invalid-token requests", async () => {
++        const paths = [
++            "/api/inventory/movements",
++            `/api/ingredients/${new mongoose.Types.ObjectId()}/movements`,
++        ];
++
++        for (const path of paths) {
++            const unauthenticated = await historyRequest({ path, token: null });
++            const invalidToken = await request(app)
++                .get(path)
++                .set(auth("not-a-valid-token"));
++            assert.equal(unauthenticated.status, 401);
++            assert.equal(invalidToken.status, 401);
++        }
++    });
++
++    test("authenticated users with a disallowed role receive 403 on both history endpoints", async () => {
++        const restrictedUserId = new mongoose.Types.ObjectId();
++        await User.collection.insertOne({
++            _id: restrictedUserId,
++            name: "Restricted Test User",
++            email: "restricted-history@test.invalid",
++            role: "manager",
++            isActive: true,
++            tokenVersion: 0,
++            createdAt: new Date(),
++            updatedAt: new Date(),
++        });
++        const restrictedToken = jwt.sign(
++            { id: restrictedUserId.toString(), tokenVersion: 0 },
++            TEST_JWT_SECRET,
++            { expiresIn: TEST_JWT_EXPIRES_IN }
++        );
++        const paths = [
++            "/api/inventory/movements",
++            `/api/ingredients/${new mongoose.Types.ObjectId()}/movements`,
++        ];
++
++        for (const path of paths) {
++            const response = await historyRequest({
++                path,
++                token: restrictedToken,
++            });
++            assert.equal(response.status, 403, response.text);
++        }
++    });
++
++    test("history endpoints validate pagination, filters, IDs, dates and query keys", async () => {
++        const invalidRequests = [
++            historyRequest({ query: { page: "0" } }),
++            historyRequest({ query: { page: "1.5" } }),
++            historyRequest({ query: { page: "9007199254740991" } }),
++            historyRequest({ query: { page: "9007199254740992" } }),
++            historyRequest({
++                query: {
++                    page: String(
++                        Math.floor(Number.MAX_SAFE_INTEGER / 100) + 2
++                    ),
++                    limit: "100",
++                },
++            }),
++            historyRequest({ query: { limit: "-1" } }),
++            historyRequest({ query: { limit: "101" } }),
++            historyRequest({ query: { type: "in" } }),
++            historyRequest({ query: { ingredientId: "not-an-object-id" } }),
++            historyRequest({ query: { performerId: "not-an-object-id" } }),
++            historyRequest({ query: { from: "2026-02-30T00:00:00Z" } }),
++            historyRequest({
++                query: {
++                    from: "2026-02-02T00:00:00Z",
++                    to: "2026-02-01T00:00:00Z",
++                },
++            }),
++            historyRequest({ query: { unknown: "value" } }),
++            historyRequest({ query: { $where: "true" } }),
++            request(app)
++                .get("/api/inventory/movements?page=1&page=2")
++                .set(auth(ownerToken)),
++            request(app)
++                .get("/api/ingredients/not-an-object-id/movements")
++                .set(auth(ownerToken)),
++            historyRequest({
++                path: `/api/ingredients/${new mongoose.Types.ObjectId()}/movements`,
++                query: { ingredientId: new mongoose.Types.ObjectId().toString() },
++            }),
++        ];
++
++        for (const invalidRequest of invalidRequests) {
++            const response = await invalidRequest;
++            assert.equal(response.status, 400, response.text);
++            assert.equal(response.body.success, false);
++        }
++    });
++
++    test("history filters include the from boundary and exclude the to boundary", async () => {
++        const firstIngredient = await createIngredient({ name: "History Flour" });
++        const secondIngredient = await createIngredient({ name: "History Sugar" });
++        const firstDate = new Date("2026-01-01T00:00:00.000Z");
++        const fromDate = new Date("2026-01-02T00:00:00.000Z");
++        const toDate = new Date("2026-01-03T00:00:00.000Z");
++        const afterToDate = new Date("2026-01-04T00:00:00.000Z");
++
++        const records = [
++            await createHistoryMovement({
++                ingredient: firstIngredient,
++                type: "IN",
++                createdAt: firstDate,
++            }),
++            await createHistoryMovement({
++                ingredient: firstIngredient,
++                type: "OUT",
++                previousStock: 2,
++                newStock: 1,
++                performedBy: employeeId,
++                createdAt: fromDate,
++            }),
++            await createHistoryMovement({
++                ingredient: firstIngredient,
++                type: "ADJUSTMENT",
++                previousStock: 1,
++                newStock: 2,
++                adjustmentDirection: "INCREASE",
++                createdAt: toDate,
++            }),
++            await createHistoryMovement({
++                ingredient: secondIngredient,
++                type: "IN",
++                performedBy: employeeId,
++                createdAt: afterToDate,
++            }),
++        ];
++
++        const dateRange = await historyRequest({
++            query: {
++                from: fromDate.toISOString(),
++                to: toDate.toISOString(),
++            },
++        });
++        const byIngredient = await historyRequest({
++            query: { ingredientId: firstIngredient._id.toString() },
++        });
++        const byPerformer = await historyRequest({
++            query: { performerId: employeeId },
++        });
++        const byType = await historyRequest({
++            query: { type: "ADJUSTMENT" },
++        });
++        const nestedFilter = await historyRequest({
++            path: `/api/ingredients/${firstIngredient._id}/movements`,
++            query: {
++                type: "OUT",
++                performerId: employeeId,
++                from: fromDate.toISOString(),
++                to: toDate.toISOString(),
++            },
++        });
++
++        for (const response of [
++            dateRange,
++            byIngredient,
++            byPerformer,
++            byType,
++            nestedFilter,
++        ]) {
++            assert.equal(response.status, 200, response.text);
++        }
++        assert.deepEqual(dateRange.body.data.map(({ _id }) => _id), [
++            records[1]._id.toString(),
++        ]);
++        assert.deepEqual(
++            new Set(byIngredient.body.data.map(({ _id }) => _id)),
++            new Set(records.slice(0, 3).map(({ _id }) => _id.toString()))
++        );
++        assert.deepEqual(
++            new Set(byPerformer.body.data.map(({ _id }) => _id)),
++            new Set([records[1]._id.toString(), records[3]._id.toString()])
++        );
++        assert.deepEqual(byType.body.data.map(({ _id }) => _id), [
++            records[2]._id.toString(),
++        ]);
++        assert.deepEqual(nestedFilter.body.data.map(({ _id }) => _id), [
++            records[1]._id.toString(),
++        ]);
++    });
++
++    test("history date filters honor equivalent ISO timestamps with different offsets", async () => {
++        const ingredient = await createIngredient();
++        const fromBoundary = new Date("2026-04-15T00:00:00.000Z");
++        const toBoundary = new Date("2026-04-15T01:00:00.000Z");
++        const included = await createHistoryMovement({
++            ingredient,
++            createdAt: fromBoundary,
++        });
++        await createHistoryMovement({
++            ingredient,
++            createdAt: toBoundary,
++        });
++
++        assert.equal(
++            new Date("2026-04-14T19:00:00-05:00").getTime(),
++            fromBoundary.getTime()
++        );
++        assert.equal(
++            new Date("2026-04-15T02:00:00+01:00").getTime(),
++            toBoundary.getTime()
++        );
++
++        const response = await historyRequest({
++            query: {
++                ingredientId: ingredient._id.toString(),
++                from: "2026-04-14T19:00:00-05:00",
++                to: "2026-04-15T02:00:00+01:00",
++            },
++        });
++
++        assert.equal(response.status, 200, response.text);
++        assert.deepEqual(response.body.data.map(({ _id }) => _id), [
++            included._id.toString(),
++        ]);
++    });
++
++    test("history date validation accepts leap day in ISO year 0000", async () => {
++        const ingredient = await createIngredient();
++        const leapDay = new Date("0000-02-29T00:00:00.000Z");
++        const movement = await createHistoryMovement({
++            ingredient,
++            createdAt: leapDay,
++        });
++
++        const response = await historyRequest({
++            query: {
++                ingredientId: ingredient._id.toString(),
++                from: "0000-02-29T00:00:00Z",
++                to: "0000-03-01T00:00:00Z",
++            },
++        });
++
++        assert.equal(response.status, 200, response.text);
++        assert.deepEqual(response.body.data.map(({ _id }) => _id), [
++            movement._id.toString(),
++        ]);
++    });
++
++    test("history pagination sorts newest first with an ID tie-breaker", async () => {
++        const ingredient = await createIngredient();
++        const baseDate = new Date("2026-02-01T00:00:00.000Z");
++        const records = [
++            await createHistoryMovement({ ingredient, createdAt: baseDate }),
++            await createHistoryMovement({
++                ingredient,
++                createdAt: new Date("2026-02-02T00:00:00.000Z"),
++            }),
++            await createHistoryMovement({
++                ingredient,
++                createdAt: new Date("2026-02-02T00:00:00.000Z"),
++            }),
++            await createHistoryMovement({
++                ingredient,
++                createdAt: new Date("2026-02-03T00:00:00.000Z"),
++            }),
++        ];
++        const expectedIds = records
++            .slice()
++            .sort((left, right) =>
++                right.createdAt - left.createdAt ||
++                right._id.toString().localeCompare(left._id.toString())
++            )
++            .map(({ _id }) => _id.toString());
++
++        const firstPage = await historyRequest({
++            path: `/api/ingredients/${ingredient._id}/movements`,
++            query: { page: "1", limit: "2" },
++        });
++        const secondPage = await historyRequest({
++            path: `/api/ingredients/${ingredient._id}/movements`,
++            query: { page: "2", limit: "2" },
++        });
++
++        assert.equal(firstPage.status, 200, firstPage.text);
++        assert.equal(secondPage.status, 200, secondPage.text);
++        assert.deepEqual(
++            firstPage.body.data.map(({ _id }) => _id),
++            expectedIds.slice(0, 2)
++        );
++        assert.deepEqual(
++            secondPage.body.data.map(({ _id }) => _id),
++            expectedIds.slice(2)
++        );
++        assert.equal(firstPage.body.pagination.hasMore, true);
++        assert.equal(firstPage.body.pagination.nextPage, 2);
++        assert.equal(secondPage.body.pagination.hasMore, false);
++        assert.equal(secondPage.body.pagination.nextPage, null);
++    });
++
++    test("inactive ingredient history remains visible and empty pages do not change stock", async () => {
++        const ingredient = await createIngredient({
++            name: "Inactive History Ingredient",
++            currentStock: 5,
++            isActive: false,
++        });
++        const movement = await createHistoryMovement({
++            ingredient,
++            previousStock: 4,
++            newStock: 5,
++        });
++        const stockBefore = (await Ingredient.findById(ingredient._id)).currentStock;
++        const historyBefore = await StockMovement.countDocuments({});
++
++        const inactiveHistory = await historyRequest({
++            path: `/api/ingredients/${ingredient._id}/movements`,
++        });
++        const emptyHistory = await historyRequest({
++            query: { ingredientId: new mongoose.Types.ObjectId().toString() },
++        });
++
++        assert.equal(inactiveHistory.status, 200, inactiveHistory.text);
++        assert.equal(inactiveHistory.body.data.length, 1);
++        assert.equal(inactiveHistory.body.data[0]._id, movement._id.toString());
++        assert.equal(inactiveHistory.body.data[0].ingredient.name, "Inactive History Ingredient");
++        assert.equal(emptyHistory.status, 200, emptyHistory.text);
++        assert.deepEqual(emptyHistory.body.data, []);
++        assert.equal(emptyHistory.body.pagination.hasMore, false);
++        assert.equal((await Ingredient.findById(ingredient._id)).currentStock, stockBefore);
++        assert.equal(await StockMovement.countDocuments({}), historyBefore);
++    });
++
++    test("history safely returns IDs and null names for missing populated references", async () => {
++        const ingredientId = new mongoose.Types.ObjectId();
++        const performedById = new mongoose.Types.ObjectId();
++        const movementId = new mongoose.Types.ObjectId();
++        const createdAt = new Date("2026-03-01T00:00:00.000Z");
++
++        await StockMovement.collection.insertOne({
++            _id: movementId,
++            ingredient: ingredientId,
++            type: "IN",
++            quantity: 1,
++            unit: "g",
++            previousStock: 0,
++            newStock: 1,
++            reason: "Orphaned reference test",
++            performedBy: performedById,
++            idempotencyKey: `orphan-${movementId}`,
++            requestHash: "orphan-reference-hash",
++            createdAt,
++            updatedAt: createdAt,
++        });
++
++        const response = await historyRequest({
++            query: { ingredientId: ingredientId.toString() },
++        });
++
++        assert.equal(response.status, 200, response.text);
++        assert.deepEqual(response.body.data[0].ingredient, {
++            _id: ingredientId.toString(),
++            name: null,
++        });
++        assert.deepEqual(response.body.data[0].performedBy, {
++            _id: performedById.toString(),
++            name: null,
++        });
++    });
+ });

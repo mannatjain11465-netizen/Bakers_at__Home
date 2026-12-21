@@ -213,8 +213,13 @@ stockMovementSchema.pre("validate", function () {
 });
 
 stockMovementSchema.index(
-    { ingredient: 1, createdAt: -1 },
-    { name: "ingredient_movement_history" }
+    { ingredient: 1, createdAt: -1, _id: -1 },
+    { name: "ingredient_movement_history_v2" }
+);
+
+stockMovementSchema.index(
+    { createdAt: -1, _id: -1 },
+    { name: "global_movement_history" }
 );
 
 stockMovementSchema.index(

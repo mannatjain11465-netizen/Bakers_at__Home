@@ -4,11 +4,18 @@ import {
     stockIn,
     stockOut,
 } from "../controllers/stockMovementController.js";
+import { getIngredientMovementHistory } from "../controllers/stockMovementHistoryController.js";
 import { protect } from "../middleware/authMiddleware.js";
 import { authorize } from "../middleware/authorize.js";
 
 const router = express.Router();
 
+router.get(
+    "/:ingredientId/movements",
+    protect,
+    authorize("owner", "employee"),
+    getIngredientMovementHistory
+);
 router.post(
     "/:ingredientId/stock-in",
     protect,
