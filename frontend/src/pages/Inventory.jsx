@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { useSearchParams } from "react-router-dom";
 import IngredientTable from "../components/IngredientTable";
+import LowStockTable from "../components/LowStockTable";
 import Layout from "../components/Layout";
 
 const tabs = [
@@ -152,6 +153,8 @@ function Inventory() {
                             activeTab === tab.id ? (
                                 <IngredientTable isOwner={isOwner} />
                             ) : null
+                        ) : tab.id === "low-stock" ? (
+                            activeTab === tab.id ? <LowStockTable /> : null
                         ) : (
                             <>
                                 <h2 className="mb-2 text-xl font-semibold text-slate-800">
