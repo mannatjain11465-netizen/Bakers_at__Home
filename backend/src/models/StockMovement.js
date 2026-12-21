@@ -122,6 +122,19 @@ const stockMovementSchema = new mongoose.Schema(
             immutable: true,
         },
 
+        productionConsumption: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "ProductionConsumption",
+            immutable: true,
+            validate: {
+                validator(value) {
+                    return value == null || this.type === "OUT";
+                },
+                message:
+                    "Only OUT movements can reference a production consumption.",
+            },
+        },
+
         idempotencyKey: {
             type: String,
             required: true,

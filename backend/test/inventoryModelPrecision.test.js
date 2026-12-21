@@ -3,6 +3,7 @@ import { test } from "node:test";
 import mongoose from "mongoose";
 
 import Ingredient from "../src/models/Ingredient.js";
+import ProductionConsumption from "../src/models/ProductionConsumption.js";
 import StockMovement from "../src/models/StockMovement.js";
 
 const validIngredient = (overrides = {}) =>
@@ -26,6 +27,17 @@ const validMovement = (overrides = {}) =>
         performedBy: new mongoose.Types.ObjectId(),
         idempotencyKey: "test-idempotency-key",
         requestHash: "test-request-hash",
+        ...overrides,
+    });
+
+const validProductionConsumption = (overrides = {}) =>
+    new ProductionConsumption({
+        order: new mongoose.Types.ObjectId(),
+        performedBy: new mongoose.Types.ObjectId(),
+        reason: "Production ingredient usage",
+        idempotencyKey: "production-consumption-key",
+        requestHash: "production-consumption-request-hash",
+        movements: [new mongoose.Types.ObjectId()],
         ...overrides,
     });
 
@@ -321,4 +333,129 @@ test("movement arithmetic and adjustment-direction rules remain enforced", async
         }),
         "adjustmentDirection"
     );
+});
+
+test("production consumption requires its audit fields", async () => {
+    const requiredFields = [
+        "order",
+        "performedBy",
+        "reason",
+        "idempotencyKey",
+        "requestHash",
+    ];
+
+    for (const field of requiredFields) {
+        await assertPathInvalid(
+            validProductionConsumption({ [field]: undefined }),
+            field
+        );
+    }
+
+    await assertPathInvalid(
+        validProductionConsumption({ reason: "   " }),
+        "reason"
+    );
+    await assertPathInvalid(
+        validProductionConsumption({ idempotencyKey: " " }),
+        "idempotencyKey"
+    );
+
+    await validProductionConsumption().validate();
+});
+
+test("production consumption can be created before movement references are added", async () => {
+    const consumption = validProductionConsumption({ movements: undefined });
+
+    assert.deepEqual(consumption.movements, []);
+    await consumption.validate();
+
+    const movementId = new mongoose.Types.ObjectId();
+    consumption.movements.push(movementId);
+
+    await consumption.validate();
+    assert.deepEqual(consumption.movements, [movementId]);
+});
+
+test("production consumption references use the expected models and timestamps", () => {
+    const schema = ProductionConsumption.schema;
+
+    assert.equal(schema.path("order").options.ref, "Order");
+    assert.equal(schema.path("performedBy").options.ref, "User");
+    assert.equal(
+        schema.path("movements").embeddedSchemaType.options.ref,
+        "StockMovement"
+    );
+    assert.equal(schema.options.timestamps, true);
+});
+
+test("production consumption has a unique idempotency-key index", () => {
+    const idempotencyIndexes = ProductionConsumption.schema
+        .indexes()
+        .filter(([fields]) => fields.idempotencyKey === 1);
+
+    assert.deepEqual(idempotencyIndexes, [
+        [
+            { idempotencyKey: 1 },
+            {
+                unique: true,
+                name: "production_consumption_idempotency_key_unique",
+            },
+        ],
+    ]);
+});
+
+test("stock movements remain valid without a consumption reference", async () => {
+    const movement = validMovement({
+        type: "OUT",
+        quantity: 0.5,
+        previousStock: 1,
+        newStock: 0.5,
+    });
+
+    assert.equal(movement.productionConsumption, undefined);
+    await movement.validate();
+});
+
+test("only OUT stock movements can reference a production consumption", async () => {
+    const productionConsumption = new mongoose.Types.ObjectId();
+
+    await validMovement({
+        type: "OUT",
+        quantity: 0.5,
+        previousStock: 1,
+        newStock: 0.5,
+        productionConsumption,
+    }).validate();
+
+    await assertPathInvalid(
+        validMovement({
+            productionConsumption,
+        }),
+        "productionConsumption"
+    );
+
+    await assertPathInvalid(
+        validMovement({
+            type: "ADJUSTMENT",
+            adjustmentDirection: "DECREASE",
+            quantity: 0.5,
+            previousStock: 1,
+            newStock: 0.5,
+            productionConsumption,
+        }),
+        "productionConsumption"
+    );
+});
+
+test("stock movement indexes remain unchanged", () => {
+    const indexNames = StockMovement.schema
+        .indexes()
+        .map(([, options]) => options.name)
+        .sort();
+
+    assert.deepEqual(indexNames, [
+        "global_movement_history",
+        "ingredient_movement_history_v2",
+        "stock_movement_idempotency_key_unique",
+    ]);
 });
