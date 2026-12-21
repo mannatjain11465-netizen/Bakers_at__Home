@@ -63,6 +63,11 @@ productionConsumptionSchema.index(
     }
 );
 
+productionConsumptionSchema.index(
+    { order: 1, createdAt: -1, _id: -1 },
+    { name: "production_consumption_order_history_v1" }
+);
+
 const ProductionConsumption = mongoose.model(
     "ProductionConsumption",
     productionConsumptionSchema

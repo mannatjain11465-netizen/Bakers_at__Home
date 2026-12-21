@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import mongoose from "mongoose";
 import Ingredient from "../models/Ingredient.js";
-import Order from "../models/Orders.js";
 import ProductionConsumption from "../models/ProductionConsumption.js";
 import StockMovement from "../models/StockMovement.js";
+import { acquireOrderCoordinationWrite } from "./orderCoordinationService.js";
 
 const MAX_SAFE_MILLIUNITS = BigInt(Number.MAX_SAFE_INTEGER);
 const MAX_STOCK_MAGNITUDE = Number.MAX_SAFE_INTEGER / 1000;
@@ -735,11 +735,11 @@ export const recordProductionConsumption = async (input) => {
                     );
                 }
 
-                const order = await Order.findById(orderId)
-                    .session(session)
-                    .select("_id")
-                    .lean();
-                if (!order) {
+                const coordinatedOrder = await acquireOrderCoordinationWrite(
+                    orderId,
+                    session
+                );
+                if (!coordinatedOrder) {
                     fail(404, "Order not found.", "ORDER_NOT_FOUND");
                 }
 
@@ -769,7 +769,7 @@ export const recordProductionConsumption = async (input) => {
 
                 const consumption = new ProductionConsumption({
                     _id: consumptionId,
-                    order: order._id,
+                    order: coordinatedOrder._id,
                     performedBy: actorId,
                     reason,
                     idempotencyKey,

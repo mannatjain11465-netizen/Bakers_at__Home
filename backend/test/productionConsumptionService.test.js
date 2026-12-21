@@ -19,6 +19,9 @@ import {
     ProductionConsumptionError,
     recordProductionConsumption,
 } from "../src/services/productionConsumptionService.js";
+import {
+    acquireOrderCoordinationWrite,
+} from "../src/services/orderCoordinationService.js";
 
 let memoryReplicaSet;
 let orderId;
@@ -181,12 +184,74 @@ describe("Production consumption service", () => {
         }
     });
 
+    test("order coordination write requires an active transaction and returns only its version", async () => {
+        const orderBefore = await Order.findById(orderId).lean();
+        const inactiveSession = await mongoose.startSession();
+
+        try {
+            await assert.rejects(
+                acquireOrderCoordinationWrite(orderId, inactiveSession),
+                TypeError
+            );
+        } finally {
+            await inactiveSession.endSession();
+        }
+
+        const session = await mongoose.startSession();
+        try {
+            session.startTransaction({
+                readConcern: { level: "snapshot" },
+                writeConcern: { w: "majority" },
+                readPreference: "primary",
+            });
+
+            const coordinatedOrder = await acquireOrderCoordinationWrite(
+                orderId,
+                session
+            );
+
+            assert.deepEqual(
+                Object.keys(coordinatedOrder).sort(),
+                ["__v", "_id"]
+            );
+            assert.equal(coordinatedOrder._id.toString(), orderId);
+            assert.equal(coordinatedOrder.__v, orderBefore.__v + 1);
+
+            await session.abortTransaction();
+        } finally {
+            if (session.inTransaction()) {
+                await session.abortTransaction();
+            }
+            await session.endSession();
+        }
+
+        const orderAfterAbort = await Order.findById(orderId).lean();
+        assert.equal(orderAfterAbort.__v, orderBefore.__v);
+
+        const missingOrderSession = await mongoose.startSession();
+        try {
+            missingOrderSession.startTransaction();
+            const missingOrder = await acquireOrderCoordinationWrite(
+                new mongoose.Types.ObjectId().toString(),
+                missingOrderSession
+            );
+            assert.equal(missingOrder, null);
+            await missingOrderSession.abortTransaction();
+        } finally {
+            if (missingOrderSession.inTransaction()) {
+                await missingOrderSession.abortTransaction();
+            }
+            await missingOrderSession.endSession();
+        }
+    });
+
     test("consumes multiple ingredient units and links all movements", async () => {
         const [flour, milk, eggs] = await Promise.all([
             createIngredient({ name: "Production flour", currentStock: 5 }),
             createIngredient({ name: "Production milk", unit: "ml", currentStock: 10 }),
             createIngredient({ name: "Production eggs", unit: "pcs", currentStock: 6 }),
         ]);
+        const orderVersionBefore = (await Order.findById(orderId).lean()).__v;
         const idempotencyKey = "multi-item-production-key";
 
         const result = await record({
@@ -232,6 +297,10 @@ describe("Production consumption service", () => {
         assert.equal((await Ingredient.findById(flour._id)).currentStock, 3.875);
         assert.equal((await Ingredient.findById(milk._id)).currentStock, 7.5);
         assert.equal((await Ingredient.findById(eggs._id)).currentStock, 4);
+        assert.equal(
+            (await Order.findById(orderId).lean()).__v,
+            orderVersionBefore + 1
+        );
 
         const storedConsumption = await ProductionConsumption.findById(
             result.consumption._id
@@ -253,6 +322,7 @@ describe("Production consumption service", () => {
     });
 
     test("insufficient stock rolls back every ingredient update and movement", async () => {
+        const orderVersionBefore = (await Order.findById(orderId).lean()).__v;
         const ingredients = await Promise.all([
             createIngredient({ name: "Rollback ingredient A", currentStock: 5 }),
             createIngredient({ name: "Rollback ingredient B", currentStock: 5 }),
@@ -286,6 +356,10 @@ describe("Production consumption service", () => {
         );
         assert.equal(await StockMovement.countDocuments({}), 0);
         assert.equal(await ProductionConsumption.countDocuments({}), 0);
+        assert.equal(
+            (await Order.findById(orderId).lean()).__v,
+            orderVersionBefore
+        );
     });
 
     test("same-key normalized replay returns the original result without another deduction", async () => {
@@ -301,6 +375,7 @@ describe("Production consumption service", () => {
             }),
         ]);
         const idempotencyKey = "production-replay-key";
+        const orderVersionBefore = (await Order.findById(orderId).lean()).__v;
         const items = [
             { ingredientId: ingredient._id.toString(), quantity: "1.250" },
             { ingredientId: unavailableIngredient._id.toString(), quantity: "2" },
@@ -310,6 +385,7 @@ describe("Production consumption service", () => {
             reason: "  Batch usage  ",
             items,
         });
+        const versionAfterFirst = (await Order.findById(orderId).lean()).__v;
 
         await Ingredient.updateOne(
             { _id: ingredient._id },
@@ -335,6 +411,11 @@ describe("Production consumption service", () => {
         assert.equal(await Ingredient.findById(unavailableIngredient._id), null);
         assert.equal(await ProductionConsumption.countDocuments({}), 1);
         assert.equal(await StockMovement.countDocuments({}), 2);
+        assert.equal(versionAfterFirst, orderVersionBefore + 1);
+        assert.equal(
+            (await Order.findById(orderId).lean()).__v,
+            versionAfterFirst
+        );
     });
 
     test("same key with changed payload or performer conflicts without ingredient reads", async () => {
@@ -342,6 +423,7 @@ describe("Production consumption service", () => {
             name: "Conflict ingredient",
             currentStock: 5,
         });
+        const orderVersionBefore = (await Order.findById(orderId).lean()).__v;
         const idempotencyKey = "production-conflict-key";
         const original = {
             idempotencyKey,
@@ -350,6 +432,7 @@ describe("Production consumption service", () => {
             ],
         };
         await record(original);
+        const versionAfterFirst = (await Order.findById(orderId).lean()).__v;
         await Ingredient.deleteOne({ _id: ingredient._id });
 
         await assertProductionError(
@@ -402,6 +485,11 @@ describe("Production consumption service", () => {
 
         assert.equal(await ProductionConsumption.countDocuments({}), 1);
         assert.equal(await StockMovement.countDocuments({}), 1);
+        assert.equal(versionAfterFirst, orderVersionBefore + 1);
+        assert.equal(
+            (await Order.findById(orderId).lean()).__v,
+            versionAfterFirst
+        );
     });
 
     test("concurrent same-key submissions commit one consumption", async () => {
@@ -409,6 +497,7 @@ describe("Production consumption service", () => {
             name: "Concurrent replay ingredient",
             currentStock: 5,
         });
+        const orderVersionBefore = (await Order.findById(orderId).lean()).__v;
         const input = {
             idempotencyKey: "concurrent-production-key",
             items: [
@@ -435,6 +524,10 @@ describe("Production consumption service", () => {
         assert.equal((await Ingredient.findById(ingredient._id)).currentStock, 3);
         assert.equal(await ProductionConsumption.countDocuments({}), 1);
         assert.equal(await StockMovement.countDocuments({}), 1);
+        assert.equal(
+            (await Order.findById(orderId).lean()).__v,
+            orderVersionBefore + 1
+        );
     });
 
     test("unknown commit outcome skips abort and same-key retry does not deduct twice", async () => {
@@ -643,6 +736,7 @@ describe("Production consumption service", () => {
     });
 
     test("missing orders or ingredients and inactive ingredients are rejected", async () => {
+        const orderVersionBefore = (await Order.findById(orderId).lean()).__v;
         const activeIngredient = await createIngredient({
             name: "Missing order ingredient",
             currentStock: 5,
@@ -692,6 +786,10 @@ describe("Production consumption service", () => {
 
         assert.equal(await ProductionConsumption.countDocuments({}), 0);
         assert.equal(await StockMovement.countDocuments({}), 0);
+        assert.equal(
+            (await Order.findById(orderId).lean()).__v,
+            orderVersionBefore
+        );
     });
 
     test("concurrent stock changes cannot overspend an ingredient", async () => {
