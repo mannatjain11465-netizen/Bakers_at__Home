@@ -11,6 +11,7 @@ import employeeRoutes from "./routes/employeeRoutes.js";
 import ingredientRoutes from "./routes/ingredientRoutes.js";
 import stockMovementRoutes from "./routes/stockMovementRoutes.js";
 import inventoryRoutes from "./routes/inventoryRoutes.js";
+import expenseRoutes from "./routes/expenseRoutes.js";
 
 const app = express();
 
@@ -27,6 +28,7 @@ app.use("/api/employees", employeeRoutes);
 app.use("/api/ingredients", ingredientRoutes);
 app.use("/api/ingredients", stockMovementRoutes);
 app.use("/api/inventory", inventoryRoutes);
+app.use("/api/expenses", expenseRoutes);
 
 app.get("/", (req, res) => {
     res.send("Bakers_at_Home API Running");

@@ -61,7 +61,7 @@ const expenseSchema = new mongoose.Schema(
             },
             validate: {
                 validator(value) {
-                    return this.$locals.expenseAmountInputValid !== false &&
+                    return this?.$locals?.expenseAmountInputValid !== false &&
                         isValidAmount(value);
                 },
                 message:
