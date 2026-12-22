@@ -23,6 +23,7 @@ import CreateEmployee from "./pages/CreateEmployee";
 import EditEmployee from "./pages/EditEmployee";
 import EmployeeProfile from "./pages/EmployeeProfile";
 import Inventory from "./pages/Inventory";
+import Expenses from "./pages/Expenses";
 
 function App() {
 
@@ -150,6 +151,15 @@ function App() {
                     element={
                         <ProtectedRoute>
                             <Inventory />
+                        </ProtectedRoute>
+                    }
+                />
+
+                <Route
+                    path="/expenses"
+                    element={
+                        <ProtectedRoute>
+                            <Expenses />
                         </ProtectedRoute>
                     }
                 />

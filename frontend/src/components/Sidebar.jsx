@@ -9,6 +9,7 @@ import {
     FiLogOut,
     FiUserCheck,
     FiX,
+    FiDollarSign,
 } from "react-icons/fi";
 
 function Sidebar({
@@ -58,6 +59,11 @@ function Sidebar({
                       name: "Employees",
                       path: "/employees",
                       icon: <FiUserCheck size={20} />,
+                  },
+                  {
+                      name: "Expenses",
+                      path: "/expenses",
+                      icon: <FiDollarSign size={20} />,
                   },
               ]
             : []),
