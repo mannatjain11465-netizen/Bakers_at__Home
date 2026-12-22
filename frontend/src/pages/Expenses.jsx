@@ -1,11 +1,32 @@
 import { useEffect, useRef, useState } from "react";
 import { Navigate } from "react-router-dom";
 import { FiDollarSign, FiEdit2, FiPlus, FiSlash } from "react-icons/fi";
+import ExpenseAnalytics from "../components/ExpenseAnalytics";
 import ExpenseForm from "../components/ExpenseForm";
 import Layout from "../components/Layout";
 import API from "../services/api";
 
 const pageSize = 25;
+const expenseCategories = [
+    "Ingredients",
+    "Packaging",
+    "Utilities",
+    "Equipment",
+    "Delivery",
+    "Maintenance",
+    "Marketing",
+    "Other",
+];
+
+const createEmptyFilters = () => ({
+    from: "",
+    to: "",
+    category: "",
+});
+
+const getFilterParams = (filters) => Object.fromEntries(
+    Object.entries(filters).filter(([, value]) => value !== "")
+);
 
 const getStoredUser = () => {
     try {
@@ -49,6 +70,12 @@ function Expenses() {
     const [reloadVersion, setReloadVersion] = useState(0);
     const [isLoading, setIsLoading] = useState(true);
     const [loadError, setLoadError] = useState("");
+    const [draftFilters, setDraftFilters] = useState(createEmptyFilters);
+    const [appliedFilters, setAppliedFilters] = useState(createEmptyFilters);
+    const [filterError, setFilterError] = useState("");
+    const [summaryData, setSummaryData] = useState(null);
+    const [isSummaryLoading, setIsSummaryLoading] = useState(true);
+    const [summaryError, setSummaryError] = useState("");
     const [successMessage, setSuccessMessage] = useState("");
     const [editingExpense, setEditingExpense] = useState(null);
     const [isCreateFormOpen, setIsCreateFormOpen] = useState(false);
@@ -69,7 +96,11 @@ function Expenses() {
         let isCurrentRequest = true;
 
         API.get("/expenses", {
-            params: { page, limit: pageSize },
+            params: {
+                ...getFilterParams(appliedFilters),
+                page,
+                limit: pageSize,
+            },
         })
             .then((response) => {
                 if (!isCurrentRequest) return;
@@ -105,7 +136,64 @@ function Expenses() {
         return () => {
             isCurrentRequest = false;
         };
-    }, [isOwner, page, reloadVersion]);
+    }, [isOwner, page, reloadVersion, appliedFilters]);
+
+    useEffect(() => {
+        if (!isOwner) return undefined;
+
+        let isCurrentRequest = true;
+
+        API.get("/expenses/summary", {
+            params: getFilterParams(appliedFilters),
+        })
+            .then((response) => {
+                if (!isCurrentRequest) return;
+
+                const result = response.data?.data;
+                if (
+                    response.data?.success !== true ||
+                    !result ||
+                    typeof result.totalAmount !== "string" ||
+                    !Number.isSafeInteger(result.expenseCount) ||
+                    !Array.isArray(result.categoryBreakdown) ||
+                    !result.categoryBreakdown.every((item) =>
+                        item &&
+                        typeof item.category === "string" &&
+                        typeof item.totalAmount === "string" &&
+                        Number.isSafeInteger(item.expenseCount)
+                    ) ||
+                    !Array.isArray(result.monthlyBreakdown) ||
+                    !result.monthlyBreakdown.every((item) =>
+                        item &&
+                        typeof item.month === "string" &&
+                        typeof item.totalAmount === "string" &&
+                        Number.isSafeInteger(item.expenseCount)
+                    )
+                ) {
+                    setSummaryData(null);
+                    setSummaryError("The expense summary response was invalid.");
+                    return;
+                }
+
+                setSummaryData(result);
+            })
+            .catch((requestError) => {
+                if (isCurrentRequest) {
+                    setSummaryData(null);
+                    setSummaryError(
+                        requestError.response?.data?.message ||
+                        "Failed to load expense analytics."
+                    );
+                }
+            })
+            .finally(() => {
+                if (isCurrentRequest) setIsSummaryLoading(false);
+            });
+
+        return () => {
+            isCurrentRequest = false;
+        };
+    }, [isOwner, appliedFilters, reloadVersion]);
 
     useEffect(() => {
         if (!expenseToVoid) return undefined;
@@ -171,6 +259,8 @@ function Expenses() {
     const refreshExpenses = () => {
         setIsLoading(true);
         setLoadError("");
+        setIsSummaryLoading(true);
+        setSummaryError("");
         setReloadVersion((version) => version + 1);
     };
 
@@ -179,6 +269,45 @@ function Expenses() {
         setLoadError("");
         setPage(nextPage);
     };
+
+    const applyFilterValues = (nextFilters) => {
+        if (
+            nextFilters.from &&
+            nextFilters.to &&
+            nextFilters.from > nextFilters.to
+        ) {
+            setFilterError("The start date must be on or before the end date.");
+            return;
+        }
+
+        setFilterError("");
+        setIsLoading(true);
+        setLoadError("");
+        setIsSummaryLoading(true);
+        setSummaryError("");
+        setAppliedFilters(nextFilters);
+        setPage(1);
+        setReloadVersion((version) => version + 1);
+    };
+
+    const handleApplyFilters = (event) => {
+        event.preventDefault();
+        applyFilterValues(draftFilters);
+    };
+
+    const clearFilters = () => {
+        const clearedFilters = createEmptyFilters();
+        setDraftFilters(clearedFilters);
+        applyFilterValues(clearedFilters);
+    };
+
+    const retrySummary = () => {
+        refreshExpenses();
+    };
+
+    const hasAppliedFilters = Boolean(
+        appliedFilters.from || appliedFilters.to || appliedFilters.category
+    );
 
     const handleExpenseSaved = (message) => {
         setEditingExpense(null);
@@ -307,6 +436,144 @@ function Expenses() {
                     />
                 )}
 
+                <form
+                    onSubmit={handleApplyFilters}
+                    className="mb-6 rounded-xl border border-pink-100 bg-white p-4 shadow-sm sm:p-6"
+                >
+                    <div className="mb-4">
+                        <h2 className="text-lg font-semibold text-slate-800">
+                            Filter expenses
+                        </h2>
+                        <p className="mt-1 text-sm text-gray-600">
+                            Apply the same filters to the expense list and analytics. Date-only bounds include the full UTC day. Voided entries remain in the list but are excluded from analytics.
+                        </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                        <div className="min-w-0">
+                            <label
+                                htmlFor="expense-filter-from"
+                                className="mb-1 block text-sm font-semibold text-slate-700"
+                            >
+                                From date
+                            </label>
+                            <input
+                                id="expense-filter-from"
+                                type="date"
+                                value={draftFilters.from}
+                                onChange={(event) => {
+                                    setDraftFilters((current) => ({
+                                        ...current,
+                                        from: event.target.value,
+                                    }));
+                                    setFilterError("");
+                                }}
+                                aria-invalid={Boolean(filterError)}
+                                aria-describedby={filterError
+                                    ? "expense-filter-error"
+                                    : undefined}
+                                className="w-full min-w-0 rounded-lg border border-pink-100 bg-white px-3 py-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-pink-300"
+                            />
+                        </div>
+
+                        <div className="min-w-0">
+                            <label
+                                htmlFor="expense-filter-to"
+                                className="mb-1 block text-sm font-semibold text-slate-700"
+                            >
+                                To date
+                            </label>
+                            <input
+                                id="expense-filter-to"
+                                type="date"
+                                value={draftFilters.to}
+                                onChange={(event) => {
+                                    setDraftFilters((current) => ({
+                                        ...current,
+                                        to: event.target.value,
+                                    }));
+                                    setFilterError("");
+                                }}
+                                aria-invalid={Boolean(filterError)}
+                                aria-describedby={filterError
+                                    ? "expense-filter-error"
+                                    : undefined}
+                                className="w-full min-w-0 rounded-lg border border-pink-100 bg-white px-3 py-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-pink-300"
+                            />
+                        </div>
+
+                        <div className="min-w-0">
+                            <label
+                                htmlFor="expense-filter-category"
+                                className="mb-1 block text-sm font-semibold text-slate-700"
+                            >
+                                Category
+                            </label>
+                            <select
+                                id="expense-filter-category"
+                                value={draftFilters.category}
+                                onChange={(event) => {
+                                    setDraftFilters((current) => ({
+                                        ...current,
+                                        category: event.target.value,
+                                    }));
+                                    setFilterError("");
+                                }}
+                                className="w-full min-w-0 rounded-lg border border-pink-100 bg-white px-3 py-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-pink-300"
+                            >
+                                <option value="">All categories</option>
+                                {expenseCategories.map((category) => (
+                                    <option key={category} value={category}>
+                                        {category}
+                                    </option>
+                                ))}
+                            </select>
+                        </div>
+
+                        <div className="flex flex-wrap items-end gap-2">
+                            <button
+                                type="submit"
+                                className="min-h-11 rounded-lg bg-pink-600 px-4 py-2 font-semibold text-white hover:bg-pink-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pink-500 focus-visible:ring-offset-2"
+                            >
+                                Apply filters
+                            </button>
+                            <button
+                                type="button"
+                                onClick={clearFilters}
+                                disabled={
+                                    !draftFilters.from &&
+                                    !draftFilters.to &&
+                                    !draftFilters.category &&
+                                    !appliedFilters.from &&
+                                    !appliedFilters.to &&
+                                    !appliedFilters.category
+                                }
+                                className="min-h-11 rounded-lg border border-pink-200 bg-white px-4 py-2 font-semibold text-pink-700 hover:bg-pink-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pink-500 disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                                Clear filters
+                            </button>
+                        </div>
+                    </div>
+
+                    {filterError && (
+                        <p
+                            id="expense-filter-error"
+                            role="alert"
+                            className="mt-3 text-sm text-red-700"
+                        >
+                            {filterError}
+                        </p>
+                    )}
+                </form>
+
+                <ExpenseAnalytics
+                    summary={summaryData}
+                    filters={appliedFilters}
+                    isLoading={isSummaryLoading}
+                    error={summaryError}
+                    onRetry={retrySummary}
+                />
+
                 {loadError && (
                     <div
                         role="alert"
@@ -336,10 +603,14 @@ function Expenses() {
                             <FiDollarSign aria-hidden="true" size={24} />
                         </span>
                         <h2 className="text-lg font-semibold text-slate-800">
-                            No expenses recorded
+                            {hasAppliedFilters
+                                ? "No expenses match these filters"
+                                : "No expenses recorded"}
                         </h2>
                         <p className="mt-2 text-sm text-gray-600">
-                            Add your first expense to start keeping a financial record.
+                            {hasAppliedFilters
+                                ? "Adjust the filters or clear them to see more expenses."
+                                : "Add your first expense to start keeping a financial record."}
                         </p>
                         {!isCreateFormOpen && (
                             <button
