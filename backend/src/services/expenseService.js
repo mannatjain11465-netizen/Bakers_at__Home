@@ -20,7 +20,7 @@ const createAndUpdateFields = new Set([
     "paymentMethod",
 ]);
 const listQueryFields = new Set(["from", "to", "category", "page", "limit"]);
-const summaryQueryFields = new Set(["from", "to"]);
+const summaryQueryFields = new Set(["from", "to", "category"]);
 const voidBodyFields = new Set(["reason"]);
 const categories = new Set(Expense.schema.path("category").enumValues);
 const paymentMethods = new Set(Expense.schema.path("paymentMethod").enumValues);
@@ -429,12 +429,21 @@ const decimalString = (value) =>
 
 export const getExpenseSummary = async ({ query = {} } = {}) => {
     const filters = parseFilters(query, summaryQueryFields);
+    const category = query.category === undefined
+        ? undefined
+        : parseCategory(query.category);
     const [summary = {
         totals: [],
         categories: [],
         months: [],
     }] = await Expense.aggregate([
-        { $match: createMongoFilter({ ...filters, includeVoided: false }) },
+        {
+            $match: createMongoFilter({
+                ...filters,
+                ...(category === undefined ? {} : { category }),
+                includeVoided: false,
+            }),
+        },
         {
             $facet: {
                 totals: [

@@ -674,6 +674,146 @@ describe("Expense API", () => {
         ]);
     });
 
+    test("filters expense summaries by category and excludes voided expenses", async () => {
+        await seedExpense({
+            amount: "0.10",
+            category: "Ingredients",
+            expenseDate: new Date("2026-01-15T12:00:00.000Z"),
+        });
+        await seedExpense({
+            amount: "0.20",
+            category: "Ingredients",
+            expenseDate: new Date("2026-01-20T12:00:00.000Z"),
+        });
+        await seedExpense({
+            amount: "1.25",
+            category: "Packaging",
+            expenseDate: new Date("2026-02-01T00:00:00.000Z"),
+        });
+        await seedExpense({
+            amount: "100.00",
+            category: "Ingredients",
+            expenseDate: new Date("2026-02-15T00:00:00.000Z"),
+            isVoided: true,
+            voidReason: "Excluded from summaries",
+        });
+
+        const response = await request(app)
+            .get("/api/expenses/summary?category=Ingredients")
+            .set(auth(ownerToken));
+
+        assert.equal(response.status, 200, response.text);
+        assert.deepEqual(response.body.data, {
+            totalAmount: "0.30",
+            expenseCount: 2,
+            categoryBreakdown: [
+                {
+                    category: "Ingredients",
+                    expenseCount: 2,
+                    totalAmount: "0.30",
+                },
+            ],
+            monthlyBreakdown: [
+                {
+                    month: "2026-01",
+                    expenseCount: 2,
+                    totalAmount: "0.30",
+                },
+            ],
+        });
+    });
+
+    test("combines date and category filters for all summary breakdowns", async () => {
+        await seedExpense({
+            amount: "0.10",
+            category: "Packaging",
+            expenseDate: new Date("2026-02-01T00:00:00.000Z"),
+        });
+        await seedExpense({
+            amount: "1.20",
+            category: "Packaging",
+            expenseDate: new Date("2026-02-28T23:59:59.999Z"),
+        });
+        await seedExpense({
+            amount: "5.00",
+            category: "Ingredients",
+            expenseDate: new Date("2026-02-15T12:00:00.000Z"),
+        });
+        await seedExpense({
+            amount: "2.00",
+            category: "Packaging",
+            expenseDate: new Date("2026-01-31T23:59:59.999Z"),
+        });
+        await seedExpense({
+            amount: "100.00",
+            category: "Packaging",
+            expenseDate: new Date("2026-02-15T12:00:00.000Z"),
+            isVoided: true,
+            voidReason: "Excluded from summaries",
+        });
+
+        const response = await request(app)
+            .get(
+                "/api/expenses/summary?from=2026-02-01&to=2026-02-28" +
+                "&category=Packaging"
+            )
+            .set(auth(ownerToken));
+
+        assert.equal(response.status, 200, response.text);
+        assert.deepEqual(response.body.data, {
+            totalAmount: "1.30",
+            expenseCount: 2,
+            categoryBreakdown: [
+                {
+                    category: "Packaging",
+                    expenseCount: 2,
+                    totalAmount: "1.30",
+                },
+            ],
+            monthlyBreakdown: [
+                {
+                    month: "2026-02",
+                    expenseCount: 2,
+                    totalAmount: "1.30",
+                },
+            ],
+        });
+    });
+
+    test("rejects invalid and duplicate summary category filters", async () => {
+        const invalidCategory = await request(app)
+            .get("/api/expenses/summary?category=Unknown")
+            .set(auth(ownerToken));
+        const duplicateCategory = await request(app)
+            .get(
+                "/api/expenses/summary?category=Ingredients" +
+                "&category=Packaging"
+            )
+            .set(auth(ownerToken));
+
+        assert.equal(invalidCategory.status, 400, invalidCategory.text);
+        assert.equal(invalidCategory.body.code, "INVALID_CATEGORY");
+        assert.equal(duplicateCategory.status, 400, duplicateCategory.text);
+        assert.equal(duplicateCategory.body.code, "INVALID_QUERY");
+    });
+
+    test("returns the existing empty-summary structure when filters match no expenses", async () => {
+        const response = await request(app)
+            .get(
+                "/api/expenses/summary?from=2026-01-01&to=2026-01-31" +
+                "&category=Other"
+            )
+            .set(auth(ownerToken));
+
+        assert.equal(response.status, 200, response.text);
+        assert.deepEqual(response.body.data, {
+            totalAmount: "0.00",
+            expenseCount: 0,
+            categoryBreakdown: [],
+            monthlyBreakdown: [],
+        });
+    });
+
     test("returns zero totals and empty breakdowns for an empty summary", async () => {
         const response = await request(app)
             .get("/api/expenses/summary")
