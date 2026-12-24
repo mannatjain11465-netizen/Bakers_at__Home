@@ -8,6 +8,11 @@ import {
     recordProductionConsumption as recordConsumption,
 } from "../services/productionConsumptionService.js";
 import { deleteOrderSafely } from "../services/orderDeletionService.js";
+import {
+    createOrderWithFinancialEvent,
+    OrderFinancialEventError,
+    updateOrderWithFinancialEvents,
+} from "../services/orderFinancialEventService.js";
 
 const orderIdPattern = /^[0-9a-f]{24}$/i;
 const productionConsumptionFields = new Set(["reason", "items"]);
@@ -41,6 +46,30 @@ const containsVersionKeyPath = (value) => {
         }
 
         return containsVersionKeyPath(nestedValue);
+    });
+};
+
+const handleFinancialOrderError = (res, error, operation) => {
+    if (error instanceof OrderFinancialEventError) {
+        if (error.statusCode >= 500) {
+            console.error(`${operation} ERROR:`, error.cause ?? error);
+        }
+
+        return res.status(error.statusCode).json({
+            success: false,
+            message:
+                error.statusCode >= 500
+                    ? "Order operation could not be completed."
+                    : error.message,
+            code: error.code,
+        });
+    }
+
+    console.error(`${operation} ERROR:`, error);
+    return res.status(500).json({
+        success: false,
+        message: "Internal server error.",
+        code: "INTERNAL_SERVER_ERROR",
     });
 };
 
@@ -98,33 +127,18 @@ const serializeConsumptionHistory = (consumption) => ({
 });
 
 const createOrder = async (req, res) => {
-
     try {
-
-        const order = await Order.create(req.body);
-
+        const order = await createOrderWithFinancialEvent({
+            orderData: req.body,
+            actorId: req.user?._id,
+        });
         return res.status(201).json({
-
             success: true,
             data: order,
-
         });
-
+    } catch (error) {
+        return handleFinancialOrderError(res, error, "CREATE ORDER");
     }
-
-    catch (error) {
-
-        console.error("CREATE ORDER ERROR:", error);
-
-        return res.status(500).json({
-
-            success: false,
-            message: error.message,
-
-        });
-
-    }
-
 };
 
 const getAllOrders = async (req, res) => {
@@ -205,9 +219,7 @@ const getOrderById = async (req, res) => {
 };
 
 const updateOrder = async (req, res) => {
-
     try {
-
         if (!isPlainObject(req.body)) {
             return res.status(400).json({
                 success: false,
@@ -216,6 +228,13 @@ const updateOrder = async (req, res) => {
         }
 
         const orderUpdates = { ...req.body };
+        if (Object.prototype.hasOwnProperty.call(orderUpdates, "_id")) {
+            return res.status(400).json({
+                success: false,
+                message: "The order ID cannot be modified.",
+                code: "IMMUTABLE_ORDER_ID",
+            });
+        }
         delete orderUpdates.__v;
         if (containsVersionKeyPath(orderUpdates)) {
             return res.status(400).json({
@@ -225,112 +244,41 @@ const updateOrder = async (req, res) => {
             });
         }
 
-        const order = await Order.findByIdAndUpdate(
-
-            req.params.id,
-
-            orderUpdates,
-
-            {
-
-                new: true,
-                runValidators: true,
-
-            }
-
-        ).populate("customer", "name phone building flatNumber");
-
-        if (!order) {
-
-            return res.status(404).json({
-
-                success: false,
-                message: "Order not found",
-
-            });
-
-        }
-
+        const order = await updateOrderWithFinancialEvents({
+            orderId: req.params.id,
+            updates: orderUpdates,
+            actorId: req.user?._id,
+        });
         return res.status(200).json({
-
             success: true,
             data: order,
-
         });
-
+    } catch (error) {
+        return handleFinancialOrderError(res, error, "UPDATE ORDER");
     }
-
-    catch (error) {
-
-        console.error("UPDATE ORDER ERROR:", error);
-
-        return res.status(500).json({
-
-            success: false,
-            message: error.message,
-
-        });
-
-    }
-
 };
 
 const updateOrderStatus = async (req, res) => {
-
     try {
-
-        const order = await Order.findByIdAndUpdate(
-
-            req.params.id,
-
-            {
-
-                status: req.body.status,
-
-            },
-
-            {
-
-                new: true,
-                runValidators: true,
-
-            }
-
-        ).populate("customer", "name phone building flatNumber");
-
-        if (!order) {
-
-            return res.status(404).json({
-
+        if (!isPlainObject(req.body)) {
+            return res.status(400).json({
                 success: false,
-                message: "Order not found",
-
+                message: "Request body must be a JSON object.",
             });
-
         }
 
+        const order = await updateOrderWithFinancialEvents({
+            orderId: req.params.id,
+            updates: { status: req.body.status },
+            actorId: req.user?._id,
+        });
         return res.status(200).json({
-
             success: true,
             data: order,
-
         });
-
+    } catch (error) {
+        return handleFinancialOrderError(res, error, "UPDATE ORDER STATUS");
     }
-
-    catch (error) {
-
-        console.error("UPDATE ORDER STATUS ERROR:", error);
-
-        return res.status(500).json({
-
-            success: false,
-            message: error.message,
-
-        });
-
-    }
-
 };
 
 const deleteOrder = async (req, res) => {

@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import Order from "../models/Orders.js";
+import OrderFinancialEvent from "../models/OrderFinancialEvent.js";
 import ProductionConsumption from "../models/ProductionConsumption.js";
 import { acquireOrderCoordinationWrite } from "./orderCoordinationService.js";
 
@@ -138,6 +139,22 @@ export const deleteOrderSafely = async (orderId) => {
                         409,
                         "Order cannot be deleted because it has production consumption history.",
                         "ORDER_HAS_PRODUCTION_CONSUMPTIONS"
+                    );
+                }
+
+                const financialEvent = await OrderFinancialEvent.findOne({
+                    order: coordinatedOrder._id,
+                })
+                    .session(session)
+                    .select("_id")
+                    .lean();
+
+                if (financialEvent) {
+                    await abortTransaction(session);
+                    throw new OrderDeletionError(
+                        409,
+                        "Order cannot be deleted because it has financial history.",
+                        "ORDER_HAS_FINANCIAL_EVENTS"
                     );
                 }
 
