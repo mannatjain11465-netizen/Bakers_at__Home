@@ -49,6 +49,36 @@ const containsVersionKeyPath = (value) => {
     });
 };
 
+const containsPaymentLedgerState = (value, path = []) => {
+    if (Array.isArray(value)) {
+        return value.some((item) => containsPaymentLedgerState(item, path));
+    }
+    if (!isPlainObject(value)) return false;
+
+    return Object.entries(value).some(([key, nestedValue]) => {
+        const nextPath = [...path, ...key.split(".")];
+        if (
+            nextPath.includes("payment") &&
+            nextPath.includes("ledgerState")
+        ) return true;
+        return containsPaymentLedgerState(nestedValue, nextPath);
+    });
+};
+
+const protectedPaymentFields = new Set(["advancePaid", "remainingAmount", "paymentStatus", "paymentMethod", "ledgerState", "reconciliation"]);
+const findProtectedPaymentField = (value, path = []) => {
+    if (Array.isArray(value)) return value.map((item) => findProtectedPaymentField(item, path)).find(Boolean);
+    if (!isPlainObject(value)) return null;
+    for (const [key, nestedValue] of Object.entries(value)) {
+        const nextPath = [...path, ...key.split(".").filter((part) => !part.startsWith("$"))];
+        const paymentIndex = nextPath.indexOf("payment");
+        if (paymentIndex >= 0 && protectedPaymentFields.has(nextPath[paymentIndex + 1])) return nextPath[paymentIndex + 1];
+        const found = findProtectedPaymentField(nestedValue, nextPath);
+        if (found) return found;
+    }
+    return null;
+};
+
 const handleFinancialOrderError = (res, error, operation) => {
     if (error instanceof OrderFinancialEventError) {
         if (error.statusCode >= 500) {
@@ -128,6 +158,15 @@ const serializeConsumptionHistory = (consumption) => ({
 
 const createOrder = async (req, res) => {
     try {
+        if (containsPaymentLedgerState(req.body)) {
+            return res.status(400).json({
+                success: false,
+                message: "The payment ledger state is server-controlled.",
+                code: "IMMUTABLE_PAYMENT_LEDGER_STATE",
+            });
+        }
+        const protectedField = findProtectedPaymentField(req.body);
+        if (protectedField) return res.status(400).json({ success: false, message: `The payment.${protectedField} field is server-managed.`, code: "IMMUTABLE_PAYMENT_FIELD" });
         const order = await createOrderWithFinancialEvent({
             orderData: req.body,
             actorId: req.user?._id,
@@ -235,6 +274,15 @@ const updateOrder = async (req, res) => {
                 code: "IMMUTABLE_ORDER_ID",
             });
         }
+        if (containsPaymentLedgerState(orderUpdates)) {
+            return res.status(400).json({
+                success: false,
+                message: "The payment ledger state is server-controlled.",
+                code: "IMMUTABLE_PAYMENT_LEDGER_STATE",
+            });
+        }
+        const protectedField = findProtectedPaymentField(orderUpdates);
+        if (protectedField) return res.status(400).json({ success: false, message: `The payment.${protectedField} field is server-managed.`, code: "IMMUTABLE_PAYMENT_FIELD" });
         delete orderUpdates.__v;
         if (containsVersionKeyPath(orderUpdates)) {
             return res.status(400).json({

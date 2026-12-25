@@ -410,6 +410,20 @@ const extractRequestedTotalAmounts = (updates) => {
     }
 };
 
+const protectedPaymentFields = new Set(["advancePaid", "remainingAmount", "paymentStatus", "paymentMethod", "ledgerState", "reconciliation"]);
+const assertProtectedPaymentFields = (value, path = []) => {
+    if (Array.isArray(value)) return value.forEach((item) => assertProtectedPaymentFields(item, path));
+    if (!isPlainObject(value)) return;
+    for (const [key, nestedValue] of Object.entries(value)) {
+        const nextPath = [...path, ...key.split(".").filter((part) => !part.startsWith("$"))];
+        const paymentIndex = nextPath.indexOf("payment");
+        if (paymentIndex >= 0 && protectedPaymentFields.has(nextPath[paymentIndex + 1])) {
+            fail(400, `The payment.${nextPath[paymentIndex + 1]} field is server-managed.`, "IMMUTABLE_PAYMENT_FIELD");
+        }
+        assertProtectedPaymentFields(nestedValue, nextPath);
+    }
+};
+
 const readFinancialHistory = async (orderId, session) => {
     const events = await OrderFinancialEvent.find({ order: orderId })
         .select("_id eventType amount historyCompleteness")
@@ -548,18 +562,32 @@ export const createOrderWithFinancialEvent = async ({
     if (!isPlainObject(orderData)) {
         fail(400, "Request body must be a JSON object.", "INVALID_ORDER_INPUT");
     }
+    assertProtectedPaymentFields(orderData);
 
     const normalizedActorId = normalizeObjectId(
         actorId,
         "Authenticated user is required.",
         "INVALID_ACTOR"
     );
-    const initialAmount = parsePositiveAmount(orderData.payment?.totalAmount);
-    const initialStatus = orderData.status ?? "Inquiry";
+    const orderDataForCreation = {
+        ...orderData,
+        payment: {
+            totalAmount: orderData.payment?.totalAmount,
+            paymentMethod: "Cash",
+            paymentStatus: "Pending",
+            advancePaid: 0,
+            remainingAmount: orderData.payment?.totalAmount,
+            ledgerState: "UNVERIFIED",
+        },
+    };
+    const initialAmount = parsePositiveAmount(
+        orderDataForCreation.payment?.totalAmount
+    );
+    const initialStatus = orderDataForCreation.status ?? "Inquiry";
 
     let orderTemplate;
     try {
-        orderTemplate = new Order(orderData);
+        orderTemplate = new Order(orderDataForCreation);
         await orderTemplate.validate();
     } catch (error) {
         throw mapOrderValidationError(error);
@@ -579,7 +607,7 @@ export const createOrderWithFinancialEvent = async ({
 
     return runTransaction(async (session) => {
         const order = new Order({
-            ...orderData,
+            ...orderDataForCreation,
             _id: orderId,
         });
         let persistedOrder;
@@ -662,7 +690,6 @@ const deriveUpdateEvents = ({
             );
         }
     }
-
     if (statusChangedToConfirmed && !hasExistingBooking) {
         if (history.events.length > 0) {
             fail(
@@ -801,6 +828,7 @@ export const updateOrderWithFinancialEvents = async ({
     if (!isPlainObject(updates)) {
         fail(400, "Request body must be a JSON object.", "INVALID_ORDER_INPUT");
     }
+    assertProtectedPaymentFields(updates);
 
     const normalizedOrderId = normalizeObjectId(
         orderId,
@@ -850,6 +878,25 @@ export const updateOrderWithFinancialEvents = async ({
             orderBefore.payment?.totalAmount,
             "stored"
         );
+        const updatesForPersistence = { ...updates };
+        if (isPlainObject(updates.payment)) {
+            const existingPayment = orderBefore.toObject().payment;
+            delete updatesForPersistence.payment;
+            updatesForPersistence.payment = {
+                paymentMethod: existingPayment?.paymentMethod ?? "Cash",
+                paymentStatus: existingPayment?.paymentStatus ?? "Pending",
+                advancePaid: existingPayment?.advancePaid ?? 0,
+                remainingAmount: existingPayment?.remainingAmount ?? orderBefore.payment?.remainingAmount ?? orderBefore.payment?.totalAmount,
+                ledgerState: existingPayment?.ledgerState ?? "UNVERIFIED",
+                ...existingPayment,
+                ...updates.payment,
+                paymentMethod: updates.payment.paymentMethod ?? existingPayment?.paymentMethod ?? "Cash",
+                paymentStatus: updates.payment.paymentStatus ?? existingPayment?.paymentStatus ?? "Pending",
+                advancePaid: updates.payment.advancePaid ?? existingPayment?.advancePaid ?? 0,
+                remainingAmount: updates.payment.remainingAmount ?? existingPayment?.remainingAmount ?? orderBefore.payment?.remainingAmount ?? existingPayment?.totalAmount ?? orderBefore.payment?.totalAmount ?? updates.payment.totalAmount,
+                ledgerState: updates.payment.ledgerState ?? existingPayment?.ledgerState ?? "UNVERIFIED",
+            };
+        }
 
         let orderAfter;
         try {
@@ -858,7 +905,7 @@ export const updateOrderWithFinancialEvents = async ({
                     _id: normalizedOrderId,
                     __v: coordinatedOrder.__v,
                 },
-                updates,
+                updatesForPersistence,
                 {
                     returnDocument: "after",
                     runValidators: true,

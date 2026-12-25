@@ -21,6 +21,7 @@ import OrderFinancialEvent from "../src/models/OrderFinancialEvent.js";
 import ProductionConsumption from "../src/models/ProductionConsumption.js";
 import StockMovement from "../src/models/StockMovement.js";
 import User from "../src/models/User.js";
+import { createOrderWithFinancialEvent } from "../src/services/orderFinancialEventService.js";
 
 const TEST_JWT_SECRET = "order-financial-event-api-test-secret";
 const TEST_JWT_EXPIRES_IN = "1h";
@@ -102,10 +103,6 @@ const orderUpdatePayload = (
     })),
     payment: {
         totalAmount: totalAmount ?? String(order.payment.totalAmount),
-        paymentMethod: order.payment.paymentMethod,
-        paymentStatus: order.payment.paymentStatus,
-        advancePaid: order.payment.advancePaid,
-        remainingAmount: order.payment.remainingAmount,
     },
     status,
     discussionNotes: discussionNotes ?? order.discussionNotes,
@@ -115,7 +112,10 @@ const orderUpdatePayload = (
 const postOrder = (body, token = ownerToken) => {
     let builder = request(app).post("/api/orders");
     if (token) builder = builder.set(auth(token));
-    return builder.send(body);
+    const payment = body.payment?.ledgerState
+        ? body.payment
+        : { totalAmount: body.payment.totalAmount };
+    return builder.send({ ...body, payment });
 };
 
 const getEvents = async (orderId) =>
@@ -666,7 +666,7 @@ describe("Order financial event API", () => {
         ]);
     });
 
-    test("payment-status changes do not create received-payment events", async () => {
+    test("payment-status changes are rejected without creating events", async () => {
         const created = await postOrder(
             orderPayload({ status: "Confirmed", totalAmount: "10.00" })
         );
@@ -680,12 +680,25 @@ describe("Order financial event API", () => {
             .set(auth(ownerToken))
             .send(payload);
 
-        assert.equal(response.status, 200, response.text);
-        assert.equal(response.body.data.payment.paymentStatus, "Paid");
+        assert.equal(response.status, 400, response.text);
         const events = await getEvents(order._id);
         assert.equal(events.length, 1);
         assert.equal(events[0].eventType, "BOOKED");
-        assertMoney(events[0].amount, "10.00");
+    });
+
+    test("total-only updates preserve protected payment projections and record the adjustment", async () => {
+        const created = await postOrder(orderPayload({ status: "Confirmed", totalAmount: "10.00" }));
+        const order = await Order.findById(created.body.data._id);
+        const payload = orderUpdatePayload(order, { totalAmount: "12.50" });
+        const response = await request(app).put(`/api/orders/${order._id}`).set(auth(ownerToken)).send(payload);
+        assert.equal(response.status, 200, response.text);
+        assert.equal(response.body.data.payment.totalAmount, 12.5);
+        assert.equal(response.body.data.payment.advancePaid, order.payment.advancePaid);
+        assert.equal(response.body.data.payment.remainingAmount, order.payment.remainingAmount);
+        assert.equal(response.body.data.payment.paymentStatus, order.payment.paymentStatus);
+        assert.equal(response.body.data.payment.paymentMethod, order.payment.paymentMethod);
+        const events = await getEvents(order._id);
+        assert.deepEqual(events.map(({ eventType }) => eventType), ["BOOKED", "ADJUSTMENT"]);
     });
 
     test("rejects zero, negative, over-limit, and over-precision order totals", async () => {
@@ -1761,5 +1774,269 @@ describe("Order financial event API", () => {
             deletion.text
         );
         assert.equal((await getEvents(created.body.data._id)).length, 1);
+    });
+
+    test("payment ledger state defaults to UNVERIFIED and cannot be client-controlled", async () => {
+        const created = await postOrder(orderPayload());
+        assert.equal(created.status, 201, created.text);
+        assert.equal(created.body.data.payment.ledgerState, "UNVERIFIED");
+
+        await Order.collection.updateOne(
+            { _id: new OBJECT_ID(created.body.data._id) },
+            { $unset: { "payment.ledgerState": "" } }
+        );
+        const legacy = await Order.findById(created.body.data._id).lean();
+        assert.notEqual(legacy.payment.ledgerState, "VERIFIED");
+
+        const invalid = await Order.findById(created.body.data._id);
+        invalid.payment.ledgerState = "UNKNOWN";
+        await assert.rejects(invalid.validate());
+
+        const blockedShapes = [
+            { payment: { ledgerState: "VERIFIED" } },
+            { "payment.ledgerState": "VERIFIED" },
+            { $set: { "payment.ledgerState": "VERIFIED" } },
+            { $set: { payment: { ledgerState: "VERIFIED" } } },
+            { $set: { payment: { "ledgerState": "VERIFIED" } }, $inc: { "payment.advancePaid": 1 } },
+        ];
+        for (const shape of blockedShapes) {
+            const update = await request(app)
+                .put(`/api/orders/${created.body.data._id}`)
+                .set(auth(ownerToken))
+                .send(shape);
+            assert.equal(update.status, 400, update.text);
+            assert.equal(update.body.code, "IMMUTABLE_PAYMENT_LEDGER_STATE");
+
+            const createAttempt = await postOrder({
+                ...orderPayload(),
+                ...shape,
+                payment: {
+                    ...orderPayload().payment,
+                    ...(shape.payment ?? {}),
+                },
+            });
+            assert.equal(createAttempt.status, 400, createAttempt.text);
+            assert.equal(createAttempt.body.code, "IMMUTABLE_PAYMENT_LEDGER_STATE");
+        }
+
+        const beforeDirectCreation = await Order.countDocuments();
+        const beforeDirectEvents = await OrderFinancialEvent.countDocuments();
+        await assert.rejects(
+            createOrderWithFinancialEvent({
+                orderData: {
+                    ...orderPayload(),
+                    payment: { ...orderPayload().payment, ledgerState: "VERIFIED" },
+                },
+                actorId: ownerId,
+            }),
+            (error) => error.code === "IMMUTABLE_PAYMENT_FIELD"
+        );
+        assert.equal(await Order.countDocuments(), beforeDirectCreation);
+        assert.equal(await OrderFinancialEvent.countDocuments(), beforeDirectEvents);
+
+        const protectedFields = ["advancePaid", "remainingAmount", "paymentStatus", "paymentMethod", "ledgerState"];
+        const creationShapes = (field) => [
+            { payment: { [field]: field === "ledgerState" ? "VERIFIED" : "Paid" } },
+            { [`payment.${field}`]: field === "ledgerState" ? "VERIFIED" : "Paid" },
+            { $set: { [`payment.${field}`]: field === "ledgerState" ? "VERIFIED" : "Paid" } },
+            { $set: { payment: { [field]: field === "ledgerState" ? "VERIFIED" : "Paid" } } },
+        ];
+        for (const field of protectedFields) {
+            for (const shape of creationShapes(field)) {
+                const beforeOrders = await Order.countDocuments();
+                const beforeEvents = await OrderFinancialEvent.countDocuments();
+                await assert.rejects(
+                    createOrderWithFinancialEvent({
+                        orderData: { ...orderPayload(), ...shape },
+                        actorId: ownerId,
+                    }),
+                    (error) => error.code === "IMMUTABLE_PAYMENT_FIELD"
+                );
+                assert.equal(await Order.countDocuments(), beforeOrders);
+                assert.equal(await OrderFinancialEvent.countDocuments(), beforeEvents);
+            }
+        }
+
+        const totalOnly = await createOrderWithFinancialEvent({
+            orderData: { ...orderPayload(), payment: { totalAmount: "25.50" } },
+            actorId: ownerId,
+        });
+        assert.equal(totalOnly.payment.totalAmount.toString(), "25.5");
+        assert.equal(totalOnly.payment.paymentMethod, "Cash");
+        assert.equal(totalOnly.payment.paymentStatus, "Pending");
+        assert.equal(totalOnly.payment.advancePaid, 0);
+        assert.equal(totalOnly.payment.remainingAmount, 25.5);
+        assert.equal(totalOnly.payment.ledgerState, "UNVERIFIED");
+    });
+
+    test("all protected payment fields are blocked through operator and nested shapes", async () => {
+        const order = await directOrder();
+        const fields = ["advancePaid", "remainingAmount", "paymentStatus", "paymentMethod", "ledgerState"];
+        const shapes = (field) => [
+            { payment: { [field]: field === "ledgerState" ? "VERIFIED" : "Paid" } },
+            { [`payment.${field}`]: field === "ledgerState" ? "VERIFIED" : "Paid" },
+            { $set: { [`payment.${field}`]: field === "ledgerState" ? "VERIFIED" : "Paid" } },
+            { $set: { payment: { [field]: field === "ledgerState" ? "VERIFIED" : "Paid" } } },
+            { $inc: { [`payment.${field}`]: 1 } },
+            { $set: { note: "legitimate", nested: [{ payment: { [field]: "Paid" } }] } },
+        ];
+        for (const field of fields) {
+            for (const shape of shapes(field)) {
+                const response = await request(app).put(`/api/orders/${order._id}`).set(auth(ownerToken)).send(shape);
+                assert.equal(response.status, 400, `${field}: ${JSON.stringify(shape)}`);
+                assert.ok(["IMMUTABLE_PAYMENT_FIELD", "IMMUTABLE_PAYMENT_LEDGER_STATE"].includes(response.body.code));
+            }
+        }
+        const total = await request(app).put(`/api/orders/${order._id}`).set(auth(ownerToken)).send({ payment: { totalAmount: "12.50" } });
+        assert.equal(total.status, 200, total.text);
+        assert.equal(total.body.data.payment.totalAmount, 12.5);
+    });
+
+    test("reconciliation metadata is complete, server-controlled, and protected", async () => {
+        const complete = await Order.create({
+            ...orderPayload(),
+            payment: {
+                totalAmount: 10,
+                paymentMethod: "Cash",
+                paymentStatus: "Pending",
+                advancePaid: 0,
+                remainingAmount: 10,
+                ledgerState: "UNVERIFIED",
+                reconciliation: {
+                    actorId: ownerId,
+                    reconciledAt: new Date("2030-01-01T00:00:00.000Z"),
+                    reason: "Legacy reconciliation",
+                    idempotencyKey: "reconciliation-test-key",
+                    requestHash: "reconciliation-test-hash",
+                },
+            },
+        });
+        assert.equal(complete.payment.reconciliation.reason, "Legacy reconciliation");
+
+        const partial = new Order({
+            ...orderPayload(),
+            payment: {
+                totalAmount: 10,
+                reconciliation: { actorId: ownerId, reason: "Incomplete" },
+            },
+        });
+        await assert.rejects(partial.validate());
+
+        const reconciliation = {
+            actorId: ownerId,
+            reconciledAt: new Date("2030-01-01T00:00:00.000Z"),
+            reason: "Legacy reconciliation",
+            idempotencyKey: "reconciliation-edge-key",
+            requestHash: "reconciliation-edge-hash",
+        };
+        const invalidMetadata = [
+            {},
+            { actorId: null, reconciledAt: null, reason: null, idempotencyKey: null, requestHash: null },
+            ...Object.keys(reconciliation).map((field) => {
+                const value = { ...reconciliation };
+                delete value[field];
+                return value;
+            }),
+            { ...reconciliation, actorId: "not-an-object-id" },
+            { ...reconciliation, reconciledAt: "not-a-date" },
+            { ...reconciliation, reason: "   " },
+            { ...reconciliation, idempotencyKey: "   " },
+            { ...reconciliation, requestHash: "   " },
+        ];
+        for (const metadata of invalidMetadata) {
+            const invalidOrder = new Order({
+                ...orderPayload(),
+                payment: { totalAmount: 10, reconciliation: metadata },
+            });
+            await assert.rejects(invalidOrder.validate(), JSON.stringify(metadata));
+        }
+
+        const order = await directOrder();
+        const shapes = [
+            { payment: { reconciliation: { actorId: ownerId } } },
+            { "payment.reconciliation.reason": "Injected" },
+            { $set: { "payment.reconciliation.reason": "Injected" } },
+            { $set: { payment: { reconciliation: { reason: "Injected" } } } },
+            { $inc: { "payment.reconciliation.requestHash": 1 } },
+            { $set: { note: "legitimate", nested: [{ payment: { reconciliation: { reason: "Injected" } } }] } },
+        ];
+        for (const shape of shapes) {
+            const update = await request(app).put(`/api/orders/${order._id}`).set(auth(ownerToken)).send(shape);
+            assert.equal(update.status, 400, JSON.stringify(shape));
+            assert.equal(update.body.code, "IMMUTABLE_PAYMENT_FIELD");
+
+            const createAttempt = await request(app)
+                .post("/api/orders")
+                .set(auth(ownerToken))
+                .send({ ...orderPayload(), ...shape });
+            assert.equal(createAttempt.status, 400, JSON.stringify(shape));
+            assert.equal(createAttempt.body.code, "IMMUTABLE_PAYMENT_FIELD");
+        }
+    });
+
+    test("assigns reconciliation metadata once on an existing order and keeps it immutable", async () => {
+        const order = await directOrder();
+        assert.equal(order.payment.reconciliation, undefined);
+        await order.validate();
+
+        const metadata = {
+            actorId: ownerId,
+            reconciledAt: new Date("2030-02-01T00:00:00.000Z"),
+            reason: "Legacy reconciliation",
+            idempotencyKey: "existing-order-reconciliation-key",
+            requestHash: "existing-order-reconciliation-hash",
+        };
+        const loaded = await Order.findById(order._id);
+        loaded.payment.reconciliation = metadata;
+        await loaded.save();
+
+        loaded.payment.reconciliation.reason = "Second assignment";
+        await assert.rejects(loaded.save(), /immutable/i);
+        loaded.payment.reconciliation = undefined;
+        await assert.rejects(loaded.save(), /immutable/i);
+
+        const persisted = await Order.findById(order._id).lean();
+        assert.equal(persisted.payment.reconciliation.actorId.toString(), ownerId.toString());
+        assert.equal(persisted.payment.reconciliation.reconciledAt.toISOString(), metadata.reconciledAt.toISOString());
+        assert.equal(persisted.payment.reconciliation.reason, metadata.reason);
+        assert.equal(persisted.payment.reconciliation.idempotencyKey, metadata.idempotencyKey);
+        assert.equal(persisted.payment.reconciliation.requestHash, metadata.requestHash);
+
+        loaded.payment.reconciliation = metadata;
+        loaded.occasion = "Unrelated update";
+        await loaded.save();
+        assert.equal((await Order.findById(order._id)).occasion, "Unrelated update");
+
+        const changed = await Order.findById(order._id);
+        changed.payment.reconciliation.reason = "Changed reason";
+        changed.payment.reconciliation.requestHash = "changed-hash";
+        await assert.rejects(changed.save(), /immutable/i);
+
+        const unchanged = await Order.findById(order._id).lean();
+        assert.equal(unchanged.payment.reconciliation.reason, metadata.reason);
+        assert.equal(unchanged.payment.reconciliation.requestHash, metadata.requestHash);
+
+        for (const remove of [
+            (document) => { document.payment.reconciliation = undefined; },
+            (document) => { document.payment.reconciliation = null; },
+            (document) => { delete document.payment.reconciliation; },
+            (document) => {
+                document.payment.reconciliation = {
+                    actorId: ownerId,
+                    reconciledAt: new Date("2030-03-01T00:00:00.000Z"),
+                    reason: "Replacement",
+                    idempotencyKey: "replacement-key",
+                    requestHash: "replacement-hash",
+                };
+            },
+        ]) {
+            const candidate = await Order.findById(order._id);
+            remove(candidate);
+            await assert.rejects(candidate.save(), /immutable/i);
+            const afterRejectedSave = await Order.findById(order._id).lean();
+            assert.equal(afterRejectedSave.payment.reconciliation.reason, metadata.reason);
+            assert.equal(afterRejectedSave.payment.reconciliation.requestHash, metadata.requestHash);
+        }
+        assert.ok(await Order.findById(order._id));
     });
 });

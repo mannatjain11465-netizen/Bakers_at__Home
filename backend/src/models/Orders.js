@@ -1,5 +1,35 @@
 import mongoose from "mongoose";
 
+const reconciliationSchema = new mongoose.Schema(
+  {
+    actorId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+    },
+    reconciledAt: {
+      type: Date,
+      required: true,
+    },
+    reason: {
+      type: String,
+      required: true,
+      trim: true,
+    },
+    idempotencyKey: {
+      type: String,
+      required: true,
+      trim: true,
+    },
+    requestHash: {
+      type: String,
+      required: true,
+      trim: true,
+    },
+  },
+  { _id: false }
+);
+
 const orderSchema = new mongoose.Schema(
 {
   customer: {
@@ -108,6 +138,17 @@ const orderSchema = new mongoose.Schema(
       type: Number,
       required: true,
     },
+
+    ledgerState: {
+      type: String,
+      enum: ["UNVERIFIED", "VERIFIED"],
+      default: "UNVERIFIED",
+    },
+
+    reconciliation: {
+      type: reconciliationSchema,
+      default: undefined,
+    },
   },
 
   status: {
@@ -131,6 +172,34 @@ const orderSchema = new mongoose.Schema(
   timestamps: true,
 }
 );
+
+orderSchema.post("init", function () {
+  const reconciliation = this.payment?.reconciliation;
+  if (reconciliation) this.$locals.originalReconciliation = reconciliation.toObject();
+});
+
+orderSchema.post("save", function () {
+  const reconciliation = this.payment?.reconciliation;
+  if (reconciliation) this.$locals.originalReconciliation = reconciliation.toObject();
+  else delete this.$locals.originalReconciliation;
+});
+
+orderSchema.pre("validate", function () {
+  const original = this.$locals.originalReconciliation;
+  const current = this.payment?.reconciliation;
+  if (!original) return;
+  if (!current) {
+    this.invalidate("payment.reconciliation", "Payment reconciliation metadata is immutable.");
+    return;
+  }
+  for (const field of ["actorId", "reconciledAt", "reason", "idempotencyKey", "requestHash"]) {
+    const before = original[field]?.toString?.() ?? original[field];
+    const after = current[field]?.toString?.() ?? current[field];
+    if (before !== after) {
+      this.invalidate(`payment.reconciliation.${field}`, "Payment reconciliation metadata is immutable.");
+    }
+  }
+});
 
 const Order = mongoose.model("Order", orderSchema);
 

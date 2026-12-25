@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import Layout from "../components/Layout";
 import API from "../services/api";
@@ -19,6 +19,33 @@ function SingleOrder() {
 
     const [order, setOrder] = useState(null);
     const [status, setStatus] = useState("");
+    const [paymentHistory, setPaymentHistory] = useState(null);
+    const [paymentLoading, setPaymentLoading] = useState(true);
+    const [paymentError, setPaymentError] = useState("");
+    const orderRequestRef = useRef(null);
+    const paymentRequestRef = useRef(null);
+    const receiptKeyRef = useRef(null);
+    const receiptSubmissionLockRef = useRef(false);
+    const refundKeyRef = useRef(null);
+    const refundSubmissionLockRef = useRef(false);
+    const reconciliationKeyRef = useRef(null);
+    const reconciliationSubmissionLockRef = useRef(false);
+    const [receiptAmount, setReceiptAmount] = useState("");
+    const [receiptMethod, setReceiptMethod] = useState("Cash");
+    const [receiptSubmitting, setReceiptSubmitting] = useState(false);
+    const [receiptError, setReceiptError] = useState("");
+    const [receiptSuccess, setReceiptSuccess] = useState("");
+    const [refundAmount, setRefundAmount] = useState("");
+    const [refundReason, setRefundReason] = useState("");
+    const [refundSubmitting, setRefundSubmitting] = useState(false);
+    const [refundError, setRefundError] = useState("");
+    const [refundSuccess, setRefundSuccess] = useState("");
+    const [reconciliationAmount, setReconciliationAmount] = useState("");
+    const [reconciliationReason, setReconciliationReason] = useState("");
+    const [reconciliationConfirmed, setReconciliationConfirmed] = useState(false);
+    const [reconciliationSubmitting, setReconciliationSubmitting] = useState(false);
+    const [reconciliationError, setReconciliationError] = useState("");
+    const [reconciliationSuccess, setReconciliationSuccess] = useState("");
 
     const { orderId } = useParams();
     const navigate = useNavigate();
@@ -41,7 +68,7 @@ function SingleOrder() {
 
         }
 
-        catch (error) {
+        catch {
 
             alert("Failed to update status.");
 
@@ -67,7 +94,7 @@ function SingleOrder() {
 
         }
 
-        catch (error) {
+        catch {
 
             alert("Failed to delete order.");
 
@@ -75,25 +102,224 @@ function SingleOrder() {
 
     };
 
-    useEffect(() => {
+    const loadOrderDetails = useCallback(() => {
+        orderRequestRef.current?.controller.abort();
+        const controller = new AbortController();
+        const requestId = Symbol("order-request");
+        orderRequestRef.current = { controller, requestId };
 
-        API.get(`/orders/${orderId}`)
+        API.get(`/orders/${orderId}`, { signal: controller.signal })
 
             .then((response) => {
 
-                setOrder(response.data.data);
-
-                setStatus(response.data.data.status);
+                if (orderRequestRef.current?.requestId === requestId) {
+                    setOrder(response.data.data);
+                    setStatus(response.data.data.status);
+                }
 
             })
 
             .catch(() => {
 
-                alert("Failed to load the order");
+                if (!controller.signal.aborted && orderRequestRef.current?.requestId === requestId) {
+                    alert("Failed to load the order");
+                }
 
             });
 
     }, [orderId]);
+
+    useEffect(() => {
+        loadOrderDetails();
+
+        return () => {
+            orderRequestRef.current?.controller.abort();
+            orderRequestRef.current = null;
+        };
+    }, [loadOrderDetails]);
+
+    const loadPaymentHistory = useCallback(() => {
+        paymentRequestRef.current?.controller.abort();
+        const controller = new AbortController();
+        const requestId = Symbol("payment-history-request");
+        paymentRequestRef.current = { controller, requestId };
+
+        setPaymentHistory(null);
+        setPaymentLoading(true);
+        setPaymentError("");
+
+        API.get(`/orders/${orderId}/payments`, { signal: controller.signal })
+            .then((response) => {
+                if (paymentRequestRef.current?.requestId === requestId) {
+                    setPaymentHistory(response.data.data);
+                }
+            })
+            .catch(() => {
+                if (!controller.signal.aborted && paymentRequestRef.current?.requestId === requestId) {
+                    setPaymentError("Failed to load payment history.");
+                }
+            })
+            .finally(() => {
+                if (paymentRequestRef.current?.requestId === requestId) {
+                    setPaymentLoading(false);
+                }
+            });
+    }, [orderId]);
+
+    useEffect(() => {
+        // The request is cancelled in cleanup when navigating or unmounting.
+        // eslint-disable-next-line react-hooks/set-state-in-effect
+        loadPaymentHistory();
+
+        return () => {
+            paymentRequestRef.current?.controller.abort();
+            paymentRequestRef.current = null;
+        };
+    }, [loadPaymentHistory]);
+
+    const handleReceiptSubmit = async (event) => {
+        if (receiptSubmissionLockRef.current) return;
+        receiptSubmissionLockRef.current = true;
+        event.preventDefault();
+        setReceiptError("");
+        setReceiptSuccess("");
+
+        try {
+            if (!/^(?:0|[1-9]\d{0,8})(?:\.\d{1,2})?$/.test(receiptAmount) || /^0(?:\.0{1,2})?$/.test(receiptAmount)) {
+                setReceiptError("Enter a positive amount with at most two decimal places.");
+                return;
+            }
+
+            if (!receiptKeyRef.current) {
+                receiptKeyRef.current = crypto.randomUUID();
+            }
+
+            setReceiptSubmitting(true);
+            await API.post(
+                `/orders/${orderId}/payments/receipts`,
+                { amount: receiptAmount, paymentMethod: receiptMethod },
+                { headers: { "Idempotency-Key": receiptKeyRef.current } }
+            );
+            setReceiptAmount("");
+            setReceiptError("");
+            setReceiptSuccess("Receipt recorded successfully.");
+            receiptKeyRef.current = null;
+            loadPaymentHistory();
+        } catch (error) {
+            const code = error.response?.data?.code;
+            const messages = {
+                PAYMENT_LEDGER_UNVERIFIED: "This order must be reconciled before recording a receipt.",
+                PAYMENT_OVERPAYMENT: "This receipt would exceed the order balance.",
+                IDEMPOTENCY_KEY_CONFLICT: "This submission conflicts with an existing payment request.",
+            };
+            setReceiptError(messages[code] || (error.response ? error.response.data?.message : "Network error. Check your connection and retry."));
+        } finally {
+            setReceiptSubmitting(false);
+            receiptSubmissionLockRef.current = false;
+        }
+    };
+
+    const handleRefundSubmit = async (event) => {
+        if (refundSubmissionLockRef.current) return;
+        refundSubmissionLockRef.current = true;
+        event.preventDefault();
+        setRefundError("");
+        setRefundSuccess("");
+
+        try {
+            if (!/^(?:0|[1-9]\d{0,8})(?:\.\d{1,2})?$/.test(refundAmount) || /^0(?:\.0{1,2})?$/.test(refundAmount)) {
+                setRefundError("Enter a positive amount with at most two decimal places.");
+                return;
+            }
+            if (!refundReason.trim()) {
+                setRefundError("Enter a refund reason.");
+                return;
+            }
+
+            if (!refundKeyRef.current) {
+                refundKeyRef.current = crypto.randomUUID();
+            }
+
+            setRefundSubmitting(true);
+            await API.post(
+                `/orders/${orderId}/payments/refunds`,
+                { amount: refundAmount, reason: refundReason },
+                { headers: { "Idempotency-Key": refundKeyRef.current } }
+            );
+            setRefundAmount("");
+            setRefundReason("");
+            setRefundError("");
+            setRefundSuccess("Refund recorded successfully.");
+            refundKeyRef.current = null;
+            loadPaymentHistory();
+        } catch (error) {
+            const code = error.response?.data?.code;
+            const messages = {
+                PAYMENT_LEDGER_UNVERIFIED: "This order must be reconciled before recording a refund.",
+                PAYMENT_OVER_REFUND: "This refund exceeds the available paid balance.",
+                REFUND_EXCEEDS_PAID_BALANCE: "This refund exceeds the available paid balance.",
+                IDEMPOTENCY_KEY_CONFLICT: "This submission conflicts with an existing payment request.",
+                INVALID_REFUND_REASON: "Enter a non-empty refund reason.",
+                INVALID_AMOUNT: "Enter a positive amount with at most two decimal places.",
+            };
+            setRefundError(messages[code] || (error.response ? error.response.data?.message : "Network error. Check your connection and retry."));
+        } finally {
+            setRefundSubmitting(false);
+            refundSubmissionLockRef.current = false;
+        }
+    };
+
+    const handleReconciliationSubmit = async (event) => {
+        if (reconciliationSubmissionLockRef.current) return;
+        reconciliationSubmissionLockRef.current = true;
+        event.preventDefault();
+        setReconciliationError("");
+        setReconciliationSuccess("");
+
+        try {
+            if (!/^(?:0|[1-9]\d{0,8})(?:\.\d{1,2})?$/.test(reconciliationAmount)) {
+                setReconciliationError("Enter zero or a positive amount with at most two decimal places.");
+                return;
+            }
+            if (!reconciliationReason.trim()) {
+                setReconciliationError("Enter a reconciliation reason.");
+                return;
+            }
+            if (!reconciliationConfirmed) {
+                setReconciliationError("Confirm the legacy balance before submitting.");
+                return;
+            }
+            if (!reconciliationKeyRef.current) reconciliationKeyRef.current = crypto.randomUUID();
+
+            setReconciliationSubmitting(true);
+            await API.post(
+                `/orders/${orderId}/payments/reconciliation`,
+                { openingBalance: reconciliationAmount, reason: reconciliationReason, idempotencyKey: reconciliationKeyRef.current }
+            );
+            setReconciliationAmount("");
+            setReconciliationReason("");
+            setReconciliationConfirmed(false);
+            setReconciliationError("");
+            setReconciliationSuccess("Legacy payment balance reconciled successfully.");
+            reconciliationKeyRef.current = null;
+            loadOrderDetails();
+            loadPaymentHistory();
+        } catch (error) {
+            const code = error.response?.data?.code;
+            const messages = {
+                PAYMENT_LEDGER_ALREADY_VERIFIED: "This order has already been reconciled.",
+                LEGACY_BALANCE_MISMATCH: "The submitted amount must exactly match the legacy advance paid.",
+                INVALID_LEGACY_PAYMENT_DATA: "The legacy payment data is inconsistent and must be reviewed.",
+                LEGACY_ADVANCE_EXCEEDS_TOTAL: "The legacy advance exceeds the order total.",
+                IDEMPOTENCY_KEY_CONFLICT: "This reconciliation conflicts with an existing request.",
+                RECONCILIATION_CONFLICT: "The reconciliation history conflicts with this request.",
+            };
+            setReconciliationError(messages[code] || (error.response ? error.response.data?.message : "Network error. Check your connection and retry."));
+        } finally {
+            setReconciliationSubmitting(false);
+            reconciliationSubmissionLockRef.current = false;
+        }
+    };
 
     if (!order) {
 
@@ -250,6 +476,36 @@ function SingleOrder() {
 
                         <div className="grid grid-cols-2 gap-6">
 
+                            {isOwner && order.payment?.ledgerState !== "VERIFIED" && (
+                                <div className="bg-white rounded-2xl shadow-md border border-pink-100 p-6">
+                                    <h2 className="text-2xl font-bold mb-3">Reconcile Legacy Payment</h2>
+                                    <p className="text-sm text-gray-600 mb-4">
+                                        Legacy advance paid: <strong>₹{order.payment?.advancePaid}</strong>. This value is unverified until you confirm it.
+                                    </p>
+                                    <form onSubmit={handleReconciliationSubmit} className="space-y-4">
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                            <label className="space-y-2">
+                                                <span className="text-sm font-semibold text-slate-700">Opening balance</span>
+                                                <input type="text" inputMode="decimal" value={reconciliationAmount} onChange={(event) => setReconciliationAmount(event.target.value)} placeholder="0.00" disabled={reconciliationSubmitting} className="w-full px-4 py-3 rounded-xl border border-pink-100 focus:outline-none focus:ring-2 focus:ring-pink-300" />
+                                            </label>
+                                            <label className="space-y-2">
+                                                <span className="text-sm font-semibold text-slate-700">Reason</span>
+                                                <input type="text" value={reconciliationReason} onChange={(event) => setReconciliationReason(event.target.value)} placeholder="Verified against previous records" disabled={reconciliationSubmitting} className="w-full px-4 py-3 rounded-xl border border-pink-100 focus:outline-none focus:ring-2 focus:ring-pink-300" />
+                                            </label>
+                                        </div>
+                                        <label className="flex items-start gap-3 text-sm text-gray-700">
+                                            <input type="checkbox" checked={reconciliationConfirmed} onChange={(event) => setReconciliationConfirmed(event.target.checked)} disabled={reconciliationSubmitting} className="mt-1" />
+                                            <span>I confirm this opening balance exactly matches the legacy advance paid.</span>
+                                        </label>
+                                        <button type="submit" disabled={reconciliationSubmitting} className="bg-pink-600 hover:bg-pink-700 disabled:opacity-50 text-white px-5 py-3 rounded-xl font-semibold">
+                                            {reconciliationSubmitting ? "Reconciling..." : "Reconcile payment"}
+                                        </button>
+                                    </form>
+                                    {reconciliationError && <p className="mt-3 text-sm text-red-500">{reconciliationError}</p>}
+                                    {reconciliationSuccess && <p className="mt-3 text-sm text-green-600">{reconciliationSuccess}</p>}
+                                </div>
+                            )}
+
                             <div
                                 className="
                                     bg-white
@@ -320,6 +576,179 @@ function SingleOrder() {
                                     )}
 
                                 </div>
+
+                            </div>
+
+                            {isOwner && (
+                                <div className="bg-white rounded-2xl shadow-md border border-pink-100 p-6">
+                                    <h2 className="text-2xl font-bold mb-6">Record Receipt</h2>
+                                    <form onSubmit={handleReceiptSubmit} className="grid grid-cols-1 sm:grid-cols-[1fr_1fr_auto] gap-4 items-end">
+                                        <label className="space-y-2">
+                                            <span className="text-sm font-semibold text-slate-700">Amount</span>
+                                            <input
+                                                type="text"
+                                                inputMode="decimal"
+                                                value={receiptAmount}
+                                                onChange={(event) => setReceiptAmount(event.target.value)}
+                                                placeholder="25.00"
+                                                disabled={receiptSubmitting}
+                                                className="w-full px-4 py-3 rounded-xl border border-pink-100 focus:outline-none focus:ring-2 focus:ring-pink-300"
+                                            />
+                                        </label>
+                                        <label className="space-y-2">
+                                            <span className="text-sm font-semibold text-slate-700">Payment method</span>
+                                            <select
+                                                value={receiptMethod}
+                                                onChange={(event) => setReceiptMethod(event.target.value)}
+                                                disabled={receiptSubmitting}
+                                                className="w-full px-4 py-3 rounded-xl border border-pink-100 focus:outline-none focus:ring-2 focus:ring-pink-300"
+                                            >
+                                                <option value="Cash">Cash</option>
+                                                <option value="Google Pay">Google Pay</option>
+                                            </select>
+                                        </label>
+                                        <button
+                                            type="submit"
+                                            disabled={receiptSubmitting}
+                                            className="bg-pink-600 hover:bg-pink-700 disabled:opacity-50 text-white px-5 py-3 rounded-xl font-semibold"
+                                        >
+                                            {receiptSubmitting ? "Recording..." : "Record receipt"}
+                                        </button>
+                                    </form>
+                                    {receiptError && <p className="mt-3 text-sm text-red-500">{receiptError}</p>}
+                                    {receiptSuccess && <p className="mt-3 text-sm text-green-600">{receiptSuccess}</p>}
+                                </div>
+                            )}
+
+                            {isOwner && (
+                                <div className="bg-white rounded-2xl shadow-md border border-pink-100 p-6">
+                                    <h2 className="text-2xl font-bold mb-6">Record Refund</h2>
+                                    <form onSubmit={handleRefundSubmit} className="grid grid-cols-1 sm:grid-cols-[1fr_1fr_auto] gap-4 items-end">
+                                        <label className="space-y-2">
+                                            <span className="text-sm font-semibold text-slate-700">Amount</span>
+                                            <input
+                                                type="text"
+                                                inputMode="decimal"
+                                                value={refundAmount}
+                                                onChange={(event) => setRefundAmount(event.target.value)}
+                                                placeholder="10.00"
+                                                disabled={refundSubmitting}
+                                                className="w-full px-4 py-3 rounded-xl border border-pink-100 focus:outline-none focus:ring-2 focus:ring-pink-300"
+                                            />
+                                        </label>
+                                        <label className="space-y-2">
+                                            <span className="text-sm font-semibold text-slate-700">Reason</span>
+                                            <input
+                                                type="text"
+                                                value={refundReason}
+                                                onChange={(event) => setRefundReason(event.target.value)}
+                                                placeholder="Customer refund"
+                                                disabled={refundSubmitting}
+                                                className="w-full px-4 py-3 rounded-xl border border-pink-100 focus:outline-none focus:ring-2 focus:ring-pink-300"
+                                            />
+                                        </label>
+                                        <button
+                                            type="submit"
+                                            disabled={refundSubmitting}
+                                            className="bg-pink-600 hover:bg-pink-700 disabled:opacity-50 text-white px-5 py-3 rounded-xl font-semibold"
+                                        >
+                                            {refundSubmitting ? "Recording..." : "Record refund"}
+                                        </button>
+                                    </form>
+                                    {refundError && <p className="mt-3 text-sm text-red-500">{refundError}</p>}
+                                    {refundSuccess && <p className="mt-3 text-sm text-green-600">{refundSuccess}</p>}
+                                </div>
+                            )}
+
+                            <div
+                                className="
+                                    bg-white
+                                    rounded-2xl
+                                    shadow-md
+                                    border
+                                    border-pink-100
+                                    p-6
+                                "
+                            >
+
+                                <h2 className="text-2xl font-bold mb-6">
+                                    Payment History
+                                </h2>
+
+                                {paymentLoading && (
+                                    <p className="text-gray-500">
+                                        Loading payment history...
+                                    </p>
+                                )}
+
+                                {!paymentLoading && paymentError && (
+                                    <div className="space-y-3">
+                                        <p className="text-red-500">{paymentError}</p>
+                                        <button
+                                            type="button"
+                                            onClick={loadPaymentHistory}
+                                            className="text-pink-600 hover:text-pink-700 font-semibold"
+                                        >
+                                            Retry
+                                        </button>
+                                    </div>
+                                )}
+
+                                {!paymentLoading && !paymentError && paymentHistory && (
+                                    <>
+                                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
+                                            <div>
+                                                <p className="text-xs uppercase text-gray-400">Total Amount</p>
+                                                <p className="font-bold text-slate-700">₹{paymentHistory.totalAmount}</p>
+                                            </div>
+                                            <div>
+                                                <p className="text-xs uppercase text-gray-400">Net Paid</p>
+                                                <p className="font-bold text-green-600">₹{paymentHistory.netPaid}</p>
+                                            </div>
+                                            <div>
+                                                <p className="text-xs uppercase text-gray-400">Outstanding</p>
+                                                <p className="font-bold text-red-500">₹{paymentHistory.outstanding}</p>
+                                            </div>
+                                        </div>
+
+                                        {paymentHistory.transactions?.length ? (
+                                            <div className="overflow-x-auto">
+                                                <table className="w-full min-w-[680px] text-left text-sm">
+                                                    <thead className="border-b border-pink-100 text-xs uppercase text-gray-400">
+                                                        <tr>
+                                                            <th className="py-3 pr-4">Type</th>
+                                                            <th className="py-3 pr-4">Amount</th>
+                                                            <th className="py-3 pr-4">Reason</th>
+                                                            <th className="py-3 pr-4">Performed by</th>
+                                                            <th className="py-3 pr-4">Date</th>
+                                                            <th className="py-3">Running net paid</th>
+                                                        </tr>
+                                                    </thead>
+                                                    <tbody>
+                                                        {paymentHistory.transactions.map((transaction) => (
+                                                            <tr key={transaction._id} className="border-b border-gray-100 last:border-0">
+                                                                <td className="py-3 pr-4 font-semibold">{transaction.type}</td>
+                                                                <td className="py-3 pr-4">₹{transaction.amount}</td>
+                                                                <td className="py-3 pr-4">{transaction.reason || "-"}</td>
+                                                                <td className="py-3 pr-4">
+                                                                    {transaction.performedBy?.name || transaction.performedBy?._id || transaction.performedBy || "-"}
+                                                                </td>
+                                                                <td className="py-3 pr-4 whitespace-nowrap">
+                                                                    {transaction.occurredAt ? new Date(transaction.occurredAt).toLocaleString() : "-"}
+                                                                </td>
+                                                                <td className="py-3">₹{transaction.runningNetPaid}</td>
+                                                            </tr>
+                                                        ))}
+                                                    </tbody>
+                                                </table>
+                                            </div>
+                                        ) : (
+                                            <p className="text-gray-500">
+                                                No payment transactions recorded yet.
+                                            </p>
+                                        )}
+                                    </>
+                                )}
 
                             </div>
 

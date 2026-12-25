@@ -11,6 +11,12 @@ import {
     createProductionConsumption,
     getProductionConsumptions,
 } from "../controllers/orderController.js";
+import {
+    createPaymentReceipt,
+    createPaymentRefund,
+    getPayments,
+    reconcilePayment,
+} from "../controllers/paymentLedgerController.js";
 
 const router = express.Router();
 
@@ -27,6 +33,30 @@ router.get(
     protect,
     authorize("owner", "employee"),
     getProductionConsumptions
+);
+router.post(
+    "/:orderId/payments/receipts",
+    protect,
+    authorize("owner"),
+    createPaymentReceipt
+);
+router.post(
+    "/:orderId/payments/refunds",
+    protect,
+    authorize("owner"),
+    createPaymentRefund
+);
+router.post(
+    "/:orderId/payments/reconciliation",
+    protect,
+    authorize("owner"),
+    reconcilePayment
+);
+router.get(
+    "/:orderId/payments",
+    protect,
+    authorize("owner", "employee"),
+    getPayments
 );
 router.get("/:id", protect, authorize("owner", "employee"), getOrderById);
 router.put("/:id", protect, authorize("owner"), updateOrder);

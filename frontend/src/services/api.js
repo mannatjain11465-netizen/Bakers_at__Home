@@ -19,3 +19,6 @@ API.interceptors.request.use(
 );
 
 export default API;
+
+export const getPaymentHistory = (orderId) =>
+    API.get(`/orders/${orderId}/payments`);

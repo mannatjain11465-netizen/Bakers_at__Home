@@ -107,10 +107,7 @@ function EditOrder(){
                 address = formData.deliveryAddress;
             }
         }
-        const payload = {
-            ...formData,
-            address: address
-        };
+        const payload = { ...formData, address, payment: { totalAmount: formData.payment.totalAmount } };
         try{
             await API.put(`/orders/${orderId}`,payload);
             alert("Order updated successfully");

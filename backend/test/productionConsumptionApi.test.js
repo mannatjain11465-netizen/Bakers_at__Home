@@ -81,7 +81,6 @@ const orderPayload = () => ({
     ],
     payment: {
         totalAmount: 10,
-        remainingAmount: 10,
     },
 });
 
